@@ -1,0 +1,1052 @@
+/// Runtime-dispatched typed paths (`TypedPath`, `TypedPathBuf`, `TypedComponent`,
+/// `TypedComponents`, `TypedAncestors`), UTF-8 checked wrappers (`Utf8UnixPath`,
+/// `Utf8UnixPathBuf`, `Utf8WindowsPath`, `Utf8WindowsPathBuf`, `Utf8TypedPath`,
+/// `Utf8TypedPathBuf`), and pure `absolutize` / `relative_to` path algebra.
+namespace typed_path
+
+// ---------------------------------------------------------------------------
+// TypedComponent & TypedComponents & TypedAncestors
+// ---------------------------------------------------------------------------
+
+/// Runtime-dispatched Unix or Windows path component (mirrors `typed_path::TypedComponent`).
+@derive(Copy)
+pub enum TypedComponent {
+    Unix(UnixComponent),
+    Windows(WindowsComponent),
+}
+
+@inline
+pub fn TypedComponent.as_bytes(c: TypedComponent) -> [u8] {
+    match c {
+        .Unix(u) => u.as_bytes(),
+        .Windows(w) => w.as_bytes(),
+    }
+}
+
+@inline
+pub fn TypedComponent.is_root(c: TypedComponent) -> bool {
+    match c {
+        .Unix(u) => u.is_root(),
+        .Windows(w) => w.is_root(),
+    }
+}
+
+@inline
+pub fn TypedComponent.is_normal(c: TypedComponent) -> bool {
+    match c {
+        .Unix(u) => u.is_normal(),
+        .Windows(w) => w.is_normal(),
+    }
+}
+
+@inline
+pub fn TypedComponent.as_normal_bytes(c: TypedComponent) -> Option<[u8]> {
+    match c {
+        .Unix(.Normal(b)) => .Some(b),
+        .Windows(.Normal(b)) => .Some(b),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn TypedComponent.is_parent(c: TypedComponent) -> bool {
+    match c {
+        .Unix(u) => u.is_parent(),
+        .Windows(w) => w.is_parent(),
+    }
+}
+
+@inline
+pub fn TypedComponent.is_current(c: TypedComponent) -> bool {
+    match c {
+        .Unix(u) => u.is_current(),
+        .Windows(w) => w.is_current(),
+    }
+}
+
+@inline
+pub fn TypedComponent.is_valid(c: TypedComponent) -> bool {
+    match c {
+        .Unix(u) => u.is_valid(),
+        .Windows(w) => w.is_valid(),
+    }
+}
+
+@inline pub fn TypedComponent.len(c: TypedComponent) -> u64 { c.as_bytes().len() }
+@inline pub fn TypedComponent.is_empty(c: TypedComponent) -> bool { c.len() == 0u64 }
+
+impl std.Eq for TypedComponent {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Unix(ua) => match b { .Unix(ub) => ua == ub, _ => false },
+            .Windows(wa) => match b { .Windows(wb) => wa == wb, _ => false },
+        }
+    }
+}
+
+impl std.Ord for TypedComponent {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .Unix(ua) => match b { .Unix(ub) => std.Ord.cmp(ua, ub), .Windows(_) => .Less },
+            .Windows(wa) => match b { .Unix(_) => .Greater, .Windows(wb) => std.Ord.cmp(wa, wb) },
+        }
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+/// Bidirectional iterator over [[TypedComponent]]s.
+pub struct TypedComponents {
+    priv kind: PathType,
+    priv unix: UnixComponents,
+    priv win: WindowsComponents,
+}
+
+@inline
+pub fn TypedComponents.as_bytes(c: TypedComponents) -> [u8] {
+    match c.kind {
+        .Unix => c.unix.as_bytes(),
+        .Windows => c.win.as_bytes(),
+    }
+}
+
+@inline
+pub fn TypedComponents.to_path(c: TypedComponents) -> TypedPath {
+    match c.kind {
+        .Unix => .Unix(c.unix.as_path()),
+        .Windows => .Windows(c.win.as_path()),
+    }
+}
+
+@inline
+pub fn TypedComponents.is_absolute(c: TypedComponents) -> bool {
+    match c.kind {
+        .Unix => c.unix.is_absolute(),
+        .Windows => c.win.is_absolute(),
+    }
+}
+
+@inline
+pub fn TypedComponents.has_root(c: TypedComponents) -> bool {
+    match c.kind {
+        .Unix => c.unix.has_root(),
+        .Windows => c.win.has_root(),
+    }
+}
+
+@inline
+pub fn TypedComponents.next(mut c: TypedComponents) -> Option<TypedComponent> {
+    match c.kind {
+        .Unix => match c.unix.next() { .Some(x) => .Some(.Unix(x)), .None => .None },
+        .Windows => match c.win.next() { .Some(x) => .Some(.Windows(x)), .None => .None },
+    }
+}
+
+@inline
+pub fn TypedComponents.next_back(mut c: TypedComponents) -> Option<TypedComponent> {
+    match c.kind {
+        .Unix => match c.unix.next_back() { .Some(x) => .Some(.Unix(x)), .None => .None },
+        .Windows => match c.win.next_back() { .Some(x) => .Some(.Windows(x)), .None => .None },
+    }
+}
+
+/// Iterator over a [[TypedPath]] and its ancestor paths (32 bytes, fits in half a cache line).
+@derive(Copy)
+pub struct TypedAncestors {
+    priv kind: PathType,
+    priv src: [u8],
+    priv end: u64,
+    priv done: bool,
+}
+
+@inline
+pub fn TypedAncestors.next(mut a: TypedAncestors) -> Option<TypedPath> {
+    if a.done {
+        return .None
+    }
+    let cur_end: u64 = a.end
+    match a.kind {
+        .Unix => {
+            let comps: UnixComponents = UnixComponents.new(a.src[0u64..cur_end])
+            match comps.next_back_span() {
+                .Some(sp) => {
+                    if sp.kind != 0u8 { a.end = comps.remaining_end() } else { a.done = true }
+                },
+                .None => a.done = true,
+            }
+            .Some(.Unix(UnixPath.new(a.src[0u64..cur_end])))
+        },
+        .Windows => {
+            let comps: WindowsComponents = WindowsComponents.new(a.src[0u64..cur_end])
+            match comps.next_back() {
+                .Some(comp) => {
+                    if !comp.is_root() { a.end = comps.remaining_end() } else { a.done = true }
+                },
+                .None => a.done = true,
+            }
+            .Some(.Windows(WindowsPath.new(a.src[0u64..cur_end])))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypedPath (Borrowed Runtime-Dispatched Path)
+// ---------------------------------------------------------------------------
+
+/// Borrowed path that is dynamically either a [[UnixPath]] or [[WindowsPath]]
+/// (mirrors `typed_path::TypedPath`).
+@derive(Copy)
+pub enum TypedPath {
+    Unix(UnixPath),
+    Windows(WindowsPath),
+}
+
+/// Construct a [[TypedPath]] with explicit [[PathType]].
+@inline
+pub fn TypedPath.new(bytes: [u8], path_type: PathType) -> TypedPath {
+    match path_type {
+        .Unix => .Unix(UnixPath.new(bytes)),
+        .Windows => .Windows(WindowsPath.new(bytes)),
+    }
+}
+
+/// Construct a Unix [[TypedPath]].
+@inline pub fn TypedPath.unix(bytes: [u8]) -> TypedPath { .Unix(UnixPath.new(bytes)) }
+
+/// Construct a Windows [[TypedPath]].
+@inline pub fn TypedPath.windows(bytes: [u8]) -> TypedPath { .Windows(WindowsPath.new(bytes)) }
+
+/// Auto-detect [[PathType]] from `bytes` using exact `typed-path 0.13.0` `TypedPath::derive` rule:
+/// if `bytes` starts with `\` or has a Windows prefix (`C:`, `\\server\share`, `\\?\...`, `\\.\...`),
+/// returns `.Windows`, otherwise `.Unix`.
+@inline
+pub fn TypedPath.derive(bytes: [u8]) -> TypedPath {
+    let wp: WindowsPath = WindowsPath.new(bytes)
+    if (bytes.len() > 0u64 && bytes[0u64] == WINDOWS_SEPARATOR) || wp.components().has_prefix() {
+        .Windows(wp)
+    } else {
+        .Unix(UnixPath.new(bytes))
+    }
+}
+
+/// Detect the [[PathType]] of `bytes` without allocating.
+@inline
+pub fn detect_path_type(bytes: [u8]) -> PathType {
+    if TypedPath.derive(bytes).is_windows() { .Windows } else { .Unix }
+}
+
+@inline pub fn TypedPath.is_unix(p: TypedPath) -> bool { p is .Unix(_) }
+@inline pub fn TypedPath.is_windows(p: TypedPath) -> bool { p is .Windows(_) }
+@inline pub fn TypedPath.path_type(p: TypedPath) -> PathType { match p { .Unix(_) => .Unix, .Windows(_) => .Windows } }
+
+@inline pub fn TypedPath.as_bytes(p: TypedPath) -> [u8] { match p { .Unix(u) => u.as_bytes(), .Windows(w) => w.as_bytes() } }
+@inline pub fn TypedPath.len(p: TypedPath) -> u64 { p.as_bytes().len() }
+@inline pub fn TypedPath.is_empty(p: TypedPath) -> bool { p.len() == 0u64 }
+@inline pub fn TypedPath.to_str(p: TypedPath) -> Option<str> { match p { .Unix(u) => u.to_str(), .Windows(w) => w.to_str() } }
+@inline pub fn TypedPath.to_string_lossy(p: TypedPath) -> str { match p { .Unix(u) => u.to_string_lossy(), .Windows(w) => w.to_string_lossy() } }
+@inline pub fn TypedPath.to_path_buf(p: TypedPath) -> TypedPathBuf { match p { .Unix(u) => TypedPathBuf.from_unix(u.as_bytes()), .Windows(w) => TypedPathBuf.from_windows(w.as_bytes()) } }
+@inline pub fn TypedPath.is_absolute(p: TypedPath) -> bool { match p { .Unix(u) => u.is_absolute(), .Windows(w) => w.is_absolute() } }
+@inline pub fn TypedPath.is_relative(p: TypedPath) -> bool { !p.is_absolute() }
+@inline pub fn TypedPath.has_root(p: TypedPath) -> bool { match p { .Unix(u) => u.has_root(), .Windows(w) => w.has_root() } }
+@inline pub fn TypedPath.is_valid(p: TypedPath) -> bool { match p { .Unix(u) => u.is_valid(), .Windows(w) => w.is_valid() } }
+
+@inline
+pub fn TypedPath.parent(p: TypedPath) -> Option<TypedPath> {
+    match p {
+        .Unix(u) => match u.parent() { .Some(par) => .Some(.Unix(par)), .None => .None },
+        .Windows(w) => match w.parent() { .Some(par) => .Some(.Windows(par)), .None => .None },
+    }
+}
+
+@inline
+pub fn TypedPath.ancestors(p: TypedPath) -> TypedAncestors {
+    match p {
+        .Unix(u) => TypedAncestors { kind: .Unix, src: u.as_bytes(), end: u.len(), done: false },
+        .Windows(w) => TypedAncestors { kind: .Windows, src: w.as_bytes(), end: w.len(), done: false },
+    }
+}
+
+@inline pub fn TypedPath.file_name(p: TypedPath) -> Option<[u8]> { match p { .Unix(u) => u.file_name(), .Windows(w) => w.file_name() } }
+@inline pub fn TypedPath.file_stem(p: TypedPath) -> Option<[u8]> { match p { .Unix(u) => u.file_stem(), .Windows(w) => w.file_stem() } }
+@inline pub fn TypedPath.extension(p: TypedPath) -> Option<[u8]> { match p { .Unix(u) => u.extension(), .Windows(w) => w.extension() } }
+
+@inline
+pub fn TypedPath.components(p: TypedPath) -> TypedComponents {
+    match p {
+        .Unix(u) => TypedComponents { kind: .Unix, unix: u.components(), win: WindowsComponents.new(b"") },
+        .Windows(w) => TypedComponents { kind: .Windows, unix: UnixComponents.new(b""), win: w.components() },
+    }
+}
+
+@inline
+pub fn TypedPath.strip_prefix(p: TypedPath, base: [u8]) -> TypedPath fails { StripPrefixError } {
+    match p {
+        .Unix(u) => .Unix(u.strip_prefix(UnixPath.new(base))?),
+        .Windows(w) => .Windows(w.strip_prefix(WindowsPath.new(base))?),
+    }
+}
+
+@inline
+pub fn TypedPath.starts_with(p: TypedPath, base: [u8]) -> bool {
+    match p {
+        .Unix(u) => u.starts_with(UnixPath.new(base)),
+        .Windows(w) => w.starts_with(WindowsPath.new(base)),
+    }
+}
+
+@inline
+pub fn TypedPath.ends_with(p: TypedPath, child: [u8]) -> bool {
+    match p {
+        .Unix(u) => u.ends_with(UnixPath.new(child)),
+        .Windows(w) => w.ends_with(WindowsPath.new(child)),
+    }
+}
+
+@inline
+pub fn TypedPath.normalize(p: TypedPath) -> TypedPathBuf {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix_path_buf(u.normalize()),
+        .Windows(w) => TypedPathBuf.from_windows_path_buf(w.normalize()),
+    }
+}
+
+@inline
+pub fn TypedPath.normalize_into(p: TypedPath, mut out: std.bytes.Bytes) {
+    match p {
+        .Unix(u) => u.normalize_into(mut out),
+        .Windows(w) => w.normalize_into(mut out),
+    }
+}
+
+@inline
+pub fn TypedPath.join(p: TypedPath, other: [u8]) -> TypedPathBuf {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix_path_buf(u.join(UnixPath.new(other))),
+        .Windows(w) => TypedPathBuf.from_windows_path_buf(w.join(WindowsPath.new(other))),
+    }
+}
+
+@inline
+pub fn TypedPath.join_checked(p: TypedPath, other: [u8]) -> TypedPathBuf fails { CheckedPathError } {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix_path_buf(u.join_checked(UnixPath.new(other))?),
+        .Windows(w) => TypedPathBuf.from_windows_path_buf(w.join_checked(WindowsPath.new(other))?),
+    }
+}
+
+@inline
+pub fn TypedPath.with_file_name(p: TypedPath, file_name: [u8]) -> TypedPathBuf {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix_path_buf(u.with_file_name(file_name)),
+        .Windows(w) => TypedPathBuf.from_windows_path_buf(w.with_file_name(file_name)),
+    }
+}
+
+@inline
+pub fn TypedPath.with_extension(p: TypedPath, extension: [u8]) -> TypedPathBuf {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix_path_buf(u.with_extension(extension)),
+        .Windows(w) => TypedPathBuf.from_windows_path_buf(w.with_extension(extension)),
+    }
+}
+
+@inline
+pub fn TypedPath.with_unix_encoding(p: TypedPath) -> TypedPathBuf {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix(u.as_bytes()),
+        .Windows(w) => TypedPathBuf.from_unix_path_buf(w.with_unix_encoding()),
+    }
+}
+
+@inline
+pub fn TypedPath.with_unix_encoding_checked(p: TypedPath) -> TypedPathBuf fails { CheckedPathError } {
+    match p {
+        .Unix(u) => TypedPathBuf.from_unix_path_buf(u.with_unix_encoding_checked()?),
+        .Windows(w) => TypedPathBuf.from_unix_path_buf(w.with_unix_encoding_checked()?),
+    }
+}
+
+@inline
+pub fn TypedPath.with_windows_encoding(p: TypedPath) -> TypedPathBuf {
+    match p {
+        .Unix(u) => TypedPathBuf.from_windows_path_buf(u.with_windows_encoding()),
+        .Windows(w) => TypedPathBuf.from_windows(w.as_bytes()),
+    }
+}
+
+@inline
+pub fn TypedPath.with_windows_encoding_checked(p: TypedPath) -> TypedPathBuf fails { CheckedPathError } {
+    match p {
+        .Unix(u) => TypedPathBuf.from_windows_path_buf(u.with_windows_encoding_checked()?),
+        .Windows(w) => TypedPathBuf.from_windows_path_buf(w.with_windows_encoding_checked()?),
+    }
+}
+
+/// Pure `absolutize` for [[TypedPath]] given an explicit `cwd` (converted to `p`'s encoding if needed).
+pub fn TypedPath.absolutize(p: TypedPath, cwd: TypedPath) -> TypedPathBuf fails { PathError } {
+    match p {
+        .Unix(u) => {
+            if u.is_absolute() {
+                return TypedPathBuf.from_unix_path_buf(u.normalize())
+            }
+            let cwd_u: UnixPathBuf = match cwd {
+                .Unix(cu) => cu.to_path_buf(),
+                .Windows(cw) => cw.with_unix_encoding(),
+            }
+            TypedPathBuf.from_unix_path_buf(u.absolutize(cwd_u.as_path())?)
+        },
+        .Windows(w) => {
+            if w.is_absolute() {
+                return TypedPathBuf.from_windows_path_buf(w.normalize())
+            }
+            let cwd_w: WindowsPathBuf = match cwd {
+                .Unix(cu) => cu.with_windows_encoding(),
+                .Windows(cw) => cw.to_path_buf(),
+            }
+            TypedPathBuf.from_windows_path_buf(w.absolutize(cwd_w.as_path())?)
+        },
+    }
+}
+
+/// Pure lexical `relative_to` between two [[TypedPath]]s of matching encoding.
+pub fn TypedPath.relative_to(from: TypedPath, to: TypedPath) -> TypedPathBuf fails { PathError } {
+    match from {
+        .Unix(fu) => match to {
+            .Unix(tu) => TypedPathBuf.from_unix_path_buf(fu.relative_to(tu)?),
+            .Windows(_) => fail PathError.IncompatiblePrefixes,
+        },
+        .Windows(fw) => match to {
+            .Windows(tw) => TypedPathBuf.from_windows_path_buf(fw.relative_to(tw)?),
+            .Unix(_) => fail PathError.IncompatiblePrefixes,
+        },
+    }
+}
+
+/// Top-level pure `absolutize(path, cwd)` helper.
+@inline
+pub fn absolutize(path: TypedPath, cwd: TypedPath) -> TypedPathBuf fails { PathError } {
+    path.absolutize(cwd)?
+}
+
+/// Top-level pure `relative_to(from, to)` helper.
+@inline
+pub fn relative_to(from: TypedPath, to: TypedPath) -> TypedPathBuf fails { PathError } {
+    from.relative_to(to)?
+}
+
+impl std.Eq for TypedPath {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Unix(ua) => match b { .Unix(ub) => ua == ub, _ => false },
+            .Windows(wa) => match b { .Windows(wb) => wa == wb, _ => false },
+        }
+    }
+}
+
+impl std.Ord for TypedPath {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .Unix(ua) => match b { .Unix(ub) => std.Ord.cmp(ua, ub), .Windows(_) => .Less },
+            .Windows(wa) => match b { .Unix(_) => .Greater, .Windows(wb) => std.Ord.cmp(wa, wb) },
+        }
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// TypedPathBuf (Owned Runtime-Dispatched PathBuf)
+// ---------------------------------------------------------------------------
+
+/// Owned path buffer that is dynamically either Unix or Windows
+/// (mirrors `typed_path::TypedPathBuf`, stored flat for zero-copy borrowing and in-place mutation).
+pub struct TypedPathBuf {
+    priv kind: PathType,
+    priv inner: std.bytes.Bytes,
+}
+
+@inline
+pub fn TypedPathBuf.new(path_type: PathType) -> TypedPathBuf {
+    TypedPathBuf { kind: path_type, inner: std.bytes.Bytes.new() }
+}
+
+@inline pub fn TypedPathBuf.unix() -> TypedPathBuf { TypedPathBuf { kind: .Unix, inner: std.bytes.Bytes.new() } }
+@inline pub fn TypedPathBuf.windows() -> TypedPathBuf { TypedPathBuf { kind: .Windows, inner: std.bytes.Bytes.new() } }
+
+@inline
+pub fn TypedPathBuf.from_unix(bytes: [u8]) -> TypedPathBuf {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    TypedPathBuf { kind: .Unix, inner: move b }
+}
+
+@inline
+pub fn TypedPathBuf.from_windows(bytes: [u8]) -> TypedPathBuf {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    TypedPathBuf { kind: .Windows, inner: move b }
+}
+
+@inline
+pub fn TypedPathBuf.from_unix_path_buf(move p: UnixPathBuf) -> TypedPathBuf {
+    TypedPathBuf { kind: .Unix, inner: std.bytes.Bytes.from_vec(p.into_vec()) }
+}
+
+@inline
+pub fn TypedPathBuf.from_windows_path_buf(move p: WindowsPathBuf) -> TypedPathBuf {
+    TypedPathBuf { kind: .Windows, inner: std.bytes.Bytes.from_vec(p.into_vec()) }
+}
+
+@inline pub fn TypedPathBuf.derive(bytes: [u8]) -> TypedPathBuf { TypedPath.derive(bytes).to_path_buf() }
+
+@inline pub fn TypedPathBuf.is_unix(p: TypedPathBuf) -> bool { p.kind is .Unix }
+@inline pub fn TypedPathBuf.is_windows(p: TypedPathBuf) -> bool { p.kind is .Windows }
+@inline pub fn TypedPathBuf.path_type(p: TypedPathBuf) -> PathType { p.kind }
+
+@inline
+pub fn TypedPathBuf.to_path(p: TypedPathBuf) -> TypedPath {
+    match p.kind {
+        .Unix => .Unix(UnixPath.new(p.inner.view_of())),
+        .Windows => .Windows(WindowsPath.new(p.inner.view_of())),
+    }
+}
+
+@inline pub fn TypedPathBuf.as_bytes(p: TypedPathBuf) -> [u8] { p.inner.view_of() }
+@inline pub fn TypedPathBuf.len(p: TypedPathBuf) -> u64 { p.inner.len() }
+@inline pub fn TypedPathBuf.is_empty(p: TypedPathBuf) -> bool { p.inner.is_empty() }
+@inline pub fn TypedPathBuf.into_vec(move p: TypedPathBuf) -> Vec<u8> { p.inner.into_vec() }
+
+@inline
+pub fn TypedPathBuf.push(mut p: TypedPathBuf, path: [u8]) {
+    match p.kind {
+        .Unix => unix_push_bytes(mut p.inner, path),
+        .Windows => windows_push_bytes(mut p.inner, path),
+    }
+}
+
+@inline
+pub fn TypedPathBuf.push_checked(mut p: TypedPathBuf, path: [u8]) fails { CheckedPathError } {
+    match p.kind {
+        .Unix => unix_push_checked_bytes(mut p.inner, path)?,
+        .Windows => windows_push_checked_bytes(mut p.inner, path)?,
+    }
+}
+
+@inline
+pub fn TypedPathBuf.pop(mut p: TypedPathBuf) -> bool {
+    let new_len: Option<u64> = match p.to_path().parent() {
+        .Some(par) => .Some(par.len()),
+        .None => .None,
+    }
+    match new_len {
+        .Some(l) => {
+            p.inner.truncate(l)
+            true
+        },
+        .None => false,
+    }
+}
+
+@inline pub fn TypedPathBuf.normalize(p: TypedPathBuf) -> TypedPathBuf { p.to_path().normalize() }
+@inline pub fn TypedPathBuf.join(p: TypedPathBuf, other: [u8]) -> TypedPathBuf { p.to_path().join(other) }
+@inline pub fn TypedPathBuf.join_checked(p: TypedPathBuf, other: [u8]) -> TypedPathBuf fails { CheckedPathError } { p.to_path().join_checked(other)? }
+@inline pub fn TypedPathBuf.with_unix_encoding(p: TypedPathBuf) -> TypedPathBuf { p.to_path().with_unix_encoding() }
+@inline pub fn TypedPathBuf.with_windows_encoding(p: TypedPathBuf) -> TypedPathBuf { p.to_path().with_windows_encoding() }
+@inline pub fn TypedPathBuf.absolutize(p: TypedPathBuf, cwd: TypedPath) -> TypedPathBuf fails { PathError } { p.to_path().absolutize(cwd)? }
+@inline pub fn TypedPathBuf.relative_to(p: TypedPathBuf, to: TypedPath) -> TypedPathBuf fails { PathError } { p.to_path().relative_to(to)? }
+
+impl std.Eq for TypedPathBuf {
+    fn eq(a: Self, b: Self) -> bool {
+        a.to_path() == b.to_path()
+    }
+}
+
+impl std.Ord for TypedPathBuf {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.to_path(), b.to_path())
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 Checked Path Wrappers (`Utf8UnixPath`, `Utf8WindowsPath`, `Utf8TypedPath`)
+// ---------------------------------------------------------------------------
+
+/// Borrowed UTF-8 Unix path slice (zero-copy `view str` wrapper, mirrors `typed_path::Utf8UnixPath`).
+@derive(Copy)
+pub struct Utf8UnixPath {
+    priv text: view str,
+}
+
+/// Wrap a UTF-8 `str`/`view str` as a [[Utf8UnixPath]] with zero allocations.
+@inline pub fn Utf8UnixPath.new(s: view str) -> Utf8UnixPath { Utf8UnixPath { text: s } }
+@inline pub fn Utf8UnixPath.as_str(p: Utf8UnixPath) -> view str { p.text }
+@inline pub fn Utf8UnixPath.as_bytes(p: Utf8UnixPath) -> [u8] { let b: [u8] = p.text; b }
+@inline pub fn Utf8UnixPath.as_bytes_path(p: Utf8UnixPath) -> UnixPath { UnixPath.new(p.as_bytes()) }
+@inline pub fn Utf8UnixPath.len(p: Utf8UnixPath) -> u64 { p.text.len() }
+@inline pub fn Utf8UnixPath.is_empty(p: Utf8UnixPath) -> bool { p.text.len() == 0u64 }
+@inline pub fn Utf8UnixPath.to_path_buf(p: Utf8UnixPath) -> Utf8UnixPathBuf { Utf8UnixPathBuf { inner: p.text.to_owned() } }
+@inline pub fn Utf8UnixPath.is_absolute(p: Utf8UnixPath) -> bool { p.as_bytes_path().is_absolute() }
+@inline pub fn Utf8UnixPath.is_relative(p: Utf8UnixPath) -> bool { p.as_bytes_path().is_relative() }
+@inline pub fn Utf8UnixPath.has_root(p: Utf8UnixPath) -> bool { p.as_bytes_path().has_root() }
+@inline pub fn Utf8UnixPath.is_valid(p: Utf8UnixPath) -> bool { p.as_bytes_path().is_valid() }
+@inline pub fn Utf8UnixPath.starts_with(p: Utf8UnixPath, base: Utf8UnixPath) -> bool { p.as_bytes_path().starts_with(base.as_bytes_path()) }
+@inline pub fn Utf8UnixPath.ends_with(p: Utf8UnixPath, child: Utf8UnixPath) -> bool { p.as_bytes_path().ends_with(child.as_bytes_path()) }
+
+/// Zero-copy parent path as [[Utf8UnixPath]].
+@inline
+pub fn Utf8UnixPath.parent(p: Utf8UnixPath) -> Option<Utf8UnixPath> {
+    let comps: UnixComponents = p.as_bytes_path().components()
+    match comps.next_back() {
+        .Some(c) => {
+            if !c.is_root() {
+                .Some(Utf8UnixPath { text: p.text[comps.remaining_start()..comps.remaining_end()] })
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Zero-copy file name as `view str`.
+@inline
+pub fn Utf8UnixPath.file_name(p: Utf8UnixPath) -> Option<view str> {
+    match p.as_bytes_path().file_name_span() {
+        .Some(sp) => .Some(p.text[sp.start..sp.end]),
+        .None => .None,
+    }
+}
+
+/// Zero-copy file stem as `view str`.
+@inline
+pub fn Utf8UnixPath.file_stem(p: Utf8UnixPath) -> Option<view str> {
+    match p.as_bytes_path().file_name_span() {
+        .Some(sp) => {
+            let b: [u8] = p.text
+            let ds: DotSplit = rsplit_file_at_dot(b[sp.start..sp.end])
+            .Some(p.text[sp.start..sp.start + ds.stem_end])
+        },
+        .None => .None,
+    }
+}
+
+/// Zero-copy file extension as `view str`.
+@inline
+pub fn Utf8UnixPath.extension(p: Utf8UnixPath) -> Option<view str> {
+    match p.as_bytes_path().file_name_span() {
+        .Some(sp) => {
+            let b: [u8] = p.text
+            let ds: DotSplit = rsplit_file_at_dot(b[sp.start..sp.end])
+            if ds.has_ext {
+                .Some(p.text[sp.start + ds.ext_start..sp.end])
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Zero-copy `strip_prefix` returning a [[Utf8UnixPath]].
+@inline
+pub fn Utf8UnixPath.strip_prefix(p: Utf8UnixPath, base: Utf8UnixPath) -> Utf8UnixPath fails { StripPrefixError } {
+    let rem: UnixPath = p.as_bytes_path().strip_prefix(base.as_bytes_path())?
+    let rem_len: u64 = rem.len()
+    let total: u64 = p.text.len()
+    Utf8UnixPath { text: p.text[total - rem_len..total] }
+}
+
+pub fn Utf8UnixPath.normalize(p: Utf8UnixPath) -> Utf8UnixPathBuf {
+    let b: UnixPathBuf = p.as_bytes_path().normalize()
+    let s: str = b.to_string_lossy()
+    Utf8UnixPathBuf { inner: move s }
+}
+
+pub fn Utf8UnixPath.join(p: Utf8UnixPath, other: Utf8UnixPath) -> Utf8UnixPathBuf {
+    let b: UnixPathBuf = p.as_bytes_path().join(other.as_bytes_path())
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.join_checked(p: Utf8UnixPath, other: Utf8UnixPath) -> Utf8UnixPathBuf fails { CheckedPathError } {
+    let b: UnixPathBuf = p.as_bytes_path().join_checked(other.as_bytes_path())?
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.with_file_name(p: Utf8UnixPath, name: view str) -> Utf8UnixPathBuf {
+    let nb: [u8] = name
+    let b: UnixPathBuf = p.as_bytes_path().with_file_name(nb)
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.with_extension(p: Utf8UnixPath, ext: view str) -> Utf8UnixPathBuf {
+    let eb: [u8] = ext
+    let b: UnixPathBuf = p.as_bytes_path().with_extension(eb)
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.with_windows_encoding(p: Utf8UnixPath) -> Utf8WindowsPathBuf {
+    let b: WindowsPathBuf = p.as_bytes_path().with_windows_encoding()
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.with_windows_encoding_checked(p: Utf8UnixPath) -> Utf8WindowsPathBuf fails { CheckedPathError } {
+    let b: WindowsPathBuf = p.as_bytes_path().with_windows_encoding_checked()?
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.absolutize(p: Utf8UnixPath, cwd: Utf8UnixPath) -> Utf8UnixPathBuf fails { PathError } {
+    let b: UnixPathBuf = p.as_bytes_path().absolutize(cwd.as_bytes_path())?
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8UnixPath.relative_to(p: Utf8UnixPath, to: Utf8UnixPath) -> Utf8UnixPathBuf fails { PathError } {
+    let b: UnixPathBuf = p.as_bytes_path().relative_to(to.as_bytes_path())?
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+impl std.Eq for Utf8UnixPath {
+    fn eq(a: Self, b: Self) -> bool { a.as_bytes_path() == b.as_bytes_path() }
+}
+
+impl std.Ord for Utf8UnixPath {
+    fn cmp(a: Self, b: Self) -> Ordering { std.Ord.cmp(a.as_bytes_path(), b.as_bytes_path()) }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+/// Owned UTF-8 Unix path buffer (mirrors `typed_path::Utf8UnixPathBuf`).
+pub struct Utf8UnixPathBuf {
+    priv inner: str,
+}
+
+@inline pub fn Utf8UnixPathBuf.new() -> Utf8UnixPathBuf { Utf8UnixPathBuf { inner: "" } }
+@inline pub fn Utf8UnixPathBuf.from_str(move s: str) -> Utf8UnixPathBuf { Utf8UnixPathBuf { inner: move s } }
+
+/// Validate arbitrary bytes as UTF-8 and construct a [[Utf8UnixPathBuf]].
+pub fn Utf8UnixPathBuf.from_bytes(bytes: [u8]) -> Utf8UnixPathBuf fails { ParseError } {
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => Utf8UnixPathBuf { inner: move s },
+        .Err(_) => fail ParseError.InvalidUtf8,
+    }
+}
+
+/// Convert a [[UnixPathBuf]] to [[Utf8UnixPathBuf]] if valid UTF-8.
+pub fn Utf8UnixPathBuf.from_bytes_path_buf(p: UnixPathBuf) -> Utf8UnixPathBuf fails { ParseError } {
+    Utf8UnixPathBuf.from_bytes(p.as_bytes())?
+}
+
+@inline pub fn Utf8UnixPathBuf.as_path(p: Utf8UnixPathBuf) -> Utf8UnixPath { Utf8UnixPath { text: p.inner } }
+@inline pub fn Utf8UnixPathBuf.as_str(p: Utf8UnixPathBuf) -> view str { p.inner }
+@inline pub fn Utf8UnixPathBuf.into_string(move p: Utf8UnixPathBuf) -> str { move p.inner }
+
+impl std.Eq for Utf8UnixPathBuf {
+    fn eq(a: Self, b: Self) -> bool { a.as_path() == b.as_path() }
+}
+
+impl std.Ord for Utf8UnixPathBuf {
+    fn cmp(a: Self, b: Self) -> Ordering { std.Ord.cmp(a.as_path(), b.as_path()) }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Show for Utf8UnixPathBuf {
+    fn show(p: Self, mut s: str) { s.push(p.inner) }
+}
+
+// ---------------------------------------------------------------------------
+// Utf8WindowsPath & Utf8WindowsPathBuf
+// ---------------------------------------------------------------------------
+
+/// Borrowed UTF-8 Windows path slice (zero-copy `view str` wrapper, mirrors `typed_path::Utf8WindowsPath`).
+@derive(Copy)
+pub struct Utf8WindowsPath {
+    priv text: view str,
+}
+
+@inline pub fn Utf8WindowsPath.new(s: view str) -> Utf8WindowsPath { Utf8WindowsPath { text: s } }
+@inline pub fn Utf8WindowsPath.as_str(p: Utf8WindowsPath) -> view str { p.text }
+@inline pub fn Utf8WindowsPath.as_bytes(p: Utf8WindowsPath) -> [u8] { let b: [u8] = p.text; b }
+@inline pub fn Utf8WindowsPath.as_bytes_path(p: Utf8WindowsPath) -> WindowsPath { WindowsPath.new(p.as_bytes()) }
+@inline pub fn Utf8WindowsPath.len(p: Utf8WindowsPath) -> u64 { p.text.len() }
+@inline pub fn Utf8WindowsPath.is_empty(p: Utf8WindowsPath) -> bool { p.text.len() == 0u64 }
+@inline pub fn Utf8WindowsPath.to_path_buf(p: Utf8WindowsPath) -> Utf8WindowsPathBuf { Utf8WindowsPathBuf { inner: p.text.to_owned() } }
+@inline pub fn Utf8WindowsPath.is_absolute(p: Utf8WindowsPath) -> bool { p.as_bytes_path().is_absolute() }
+@inline pub fn Utf8WindowsPath.is_relative(p: Utf8WindowsPath) -> bool { p.as_bytes_path().is_relative() }
+@inline pub fn Utf8WindowsPath.has_root(p: Utf8WindowsPath) -> bool { p.as_bytes_path().has_root() }
+@inline pub fn Utf8WindowsPath.is_valid(p: Utf8WindowsPath) -> bool { p.as_bytes_path().is_valid() }
+@inline pub fn Utf8WindowsPath.is_valid_strict(p: Utf8WindowsPath) -> bool { p.as_bytes_path().is_valid_strict() }
+@inline pub fn Utf8WindowsPath.starts_with(p: Utf8WindowsPath, base: Utf8WindowsPath) -> bool { p.as_bytes_path().starts_with(base.as_bytes_path()) }
+@inline pub fn Utf8WindowsPath.ends_with(p: Utf8WindowsPath, child: Utf8WindowsPath) -> bool { p.as_bytes_path().ends_with(child.as_bytes_path()) }
+
+@inline
+pub fn Utf8WindowsPath.parent(p: Utf8WindowsPath) -> Option<Utf8WindowsPath> {
+    let comps: WindowsComponents = p.as_bytes_path().components()
+    match comps.next_back() {
+        .Some(c) => {
+            if !c.is_root() {
+                .Some(Utf8WindowsPath { text: p.text[comps.remaining_start()..comps.remaining_end()] })
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+@inline
+pub fn Utf8WindowsPath.file_name(p: Utf8WindowsPath) -> Option<view str> {
+    match p.as_bytes_path().file_name_span() {
+        .Some(sp) => .Some(p.text[sp.start..sp.end]),
+        .None => .None,
+    }
+}
+
+@inline
+pub fn Utf8WindowsPath.file_stem(p: Utf8WindowsPath) -> Option<view str> {
+    match p.as_bytes_path().file_name_span() {
+        .Some(sp) => {
+            let b: [u8] = p.text
+            let ds: DotSplit = rsplit_file_at_dot(b[sp.start..sp.end])
+            .Some(p.text[sp.start..sp.start + ds.stem_end])
+        },
+        .None => .None,
+    }
+}
+
+@inline
+pub fn Utf8WindowsPath.extension(p: Utf8WindowsPath) -> Option<view str> {
+    match p.as_bytes_path().file_name_span() {
+        .Some(sp) => {
+            let b: [u8] = p.text
+            let ds: DotSplit = rsplit_file_at_dot(b[sp.start..sp.end])
+            if ds.has_ext {
+                .Some(p.text[sp.start + ds.ext_start..sp.end])
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+@inline
+pub fn Utf8WindowsPath.strip_prefix(p: Utf8WindowsPath, base: Utf8WindowsPath) -> Utf8WindowsPath fails { StripPrefixError } {
+    let rem: WindowsPath = p.as_bytes_path().strip_prefix(base.as_bytes_path())?
+    let rem_len: u64 = rem.len()
+    let total: u64 = p.text.len()
+    Utf8WindowsPath { text: p.text[total - rem_len..total] }
+}
+
+pub fn Utf8WindowsPath.normalize(p: Utf8WindowsPath) -> Utf8WindowsPathBuf {
+    let b: WindowsPathBuf = p.as_bytes_path().normalize()
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.join(p: Utf8WindowsPath, other: Utf8WindowsPath) -> Utf8WindowsPathBuf {
+    let b: WindowsPathBuf = p.as_bytes_path().join(other.as_bytes_path())
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.join_checked(p: Utf8WindowsPath, other: Utf8WindowsPath) -> Utf8WindowsPathBuf fails { CheckedPathError } {
+    let b: WindowsPathBuf = p.as_bytes_path().join_checked(other.as_bytes_path())?
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.with_file_name(p: Utf8WindowsPath, name: view str) -> Utf8WindowsPathBuf {
+    let nb: [u8] = name
+    let b: WindowsPathBuf = p.as_bytes_path().with_file_name(nb)
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.with_extension(p: Utf8WindowsPath, ext: view str) -> Utf8WindowsPathBuf {
+    let eb: [u8] = ext
+    let b: WindowsPathBuf = p.as_bytes_path().with_extension(eb)
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.with_unix_encoding(p: Utf8WindowsPath) -> Utf8UnixPathBuf {
+    let b: UnixPathBuf = p.as_bytes_path().with_unix_encoding()
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.with_unix_encoding_checked(p: Utf8WindowsPath) -> Utf8UnixPathBuf fails { CheckedPathError } {
+    let b: UnixPathBuf = p.as_bytes_path().with_unix_encoding_checked()?
+    Utf8UnixPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.absolutize(p: Utf8WindowsPath, cwd: Utf8WindowsPath) -> Utf8WindowsPathBuf fails { PathError } {
+    let b: WindowsPathBuf = p.as_bytes_path().absolutize(cwd.as_bytes_path())?
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+pub fn Utf8WindowsPath.relative_to(p: Utf8WindowsPath, to: Utf8WindowsPath) -> Utf8WindowsPathBuf fails { PathError } {
+    let b: WindowsPathBuf = p.as_bytes_path().relative_to(to.as_bytes_path())?
+    Utf8WindowsPathBuf { inner: b.to_string_lossy() }
+}
+
+impl std.Eq for Utf8WindowsPath {
+    fn eq(a: Self, b: Self) -> bool { a.as_bytes_path() == b.as_bytes_path() }
+}
+
+impl std.Ord for Utf8WindowsPath {
+    fn cmp(a: Self, b: Self) -> Ordering { std.Ord.cmp(a.as_bytes_path(), b.as_bytes_path()) }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+/// Owned UTF-8 Windows path buffer (mirrors `typed_path::Utf8WindowsPathBuf`).
+pub struct Utf8WindowsPathBuf {
+    priv inner: str,
+}
+
+@inline pub fn Utf8WindowsPathBuf.new() -> Utf8WindowsPathBuf { Utf8WindowsPathBuf { inner: "" } }
+@inline pub fn Utf8WindowsPathBuf.from_str(move s: str) -> Utf8WindowsPathBuf { Utf8WindowsPathBuf { inner: move s } }
+
+pub fn Utf8WindowsPathBuf.from_bytes(bytes: [u8]) -> Utf8WindowsPathBuf fails { ParseError } {
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => Utf8WindowsPathBuf { inner: move s },
+        .Err(_) => fail ParseError.InvalidUtf8,
+    }
+}
+
+pub fn Utf8WindowsPathBuf.from_bytes_path_buf(p: WindowsPathBuf) -> Utf8WindowsPathBuf fails { ParseError } {
+    Utf8WindowsPathBuf.from_bytes(p.as_bytes())?
+}
+
+@inline pub fn Utf8WindowsPathBuf.as_path(p: Utf8WindowsPathBuf) -> Utf8WindowsPath { Utf8WindowsPath { text: p.inner } }
+@inline pub fn Utf8WindowsPathBuf.as_str(p: Utf8WindowsPathBuf) -> view str { p.inner }
+@inline pub fn Utf8WindowsPathBuf.into_string(move p: Utf8WindowsPathBuf) -> str { move p.inner }
+
+impl std.Eq for Utf8WindowsPathBuf {
+    fn eq(a: Self, b: Self) -> bool { a.as_path() == b.as_path() }
+}
+
+impl std.Ord for Utf8WindowsPathBuf {
+    fn cmp(a: Self, b: Self) -> Ordering { std.Ord.cmp(a.as_path(), b.as_path()) }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Show for Utf8WindowsPathBuf {
+    fn show(p: Self, mut s: str) { s.push(p.inner) }
+}
+
+// ---------------------------------------------------------------------------
+// Utf8TypedPath & Utf8TypedPathBuf
+// ---------------------------------------------------------------------------
+
+/// Borrowed UTF-8 runtime-dispatched path (`Unix` or `Windows`, mirrors `typed_path::Utf8TypedPath`).
+@derive(Copy)
+pub enum Utf8TypedPath {
+    Unix(Utf8UnixPath),
+    Windows(Utf8WindowsPath),
+}
+
+@inline
+pub fn Utf8TypedPath.new(s: view str, path_type: PathType) -> Utf8TypedPath {
+    match path_type {
+        .Unix => .Unix(Utf8UnixPath.new(s)),
+        .Windows => .Windows(Utf8WindowsPath.new(s)),
+    }
+}
+
+@inline pub fn Utf8TypedPath.unix(s: view str) -> Utf8TypedPath { .Unix(Utf8UnixPath.new(s)) }
+@inline pub fn Utf8TypedPath.windows(s: view str) -> Utf8TypedPath { .Windows(Utf8WindowsPath.new(s)) }
+
+@inline
+pub fn Utf8TypedPath.derive(s: view str) -> Utf8TypedPath {
+    let b: [u8] = s
+    if TypedPath.derive(b).is_windows() {
+        .Windows(Utf8WindowsPath.new(s))
+    } else {
+        .Unix(Utf8UnixPath.new(s))
+    }
+}
+
+@inline pub fn Utf8TypedPath.is_unix(p: Utf8TypedPath) -> bool { p is .Unix(_) }
+@inline pub fn Utf8TypedPath.is_windows(p: Utf8TypedPath) -> bool { p is .Windows(_) }
+@inline pub fn Utf8TypedPath.as_str(p: Utf8TypedPath) -> view str { match p { .Unix(u) => u.as_str(), .Windows(w) => w.as_str() } }
+@inline pub fn Utf8TypedPath.is_absolute(p: Utf8TypedPath) -> bool { match p { .Unix(u) => u.is_absolute(), .Windows(w) => w.is_absolute() } }
+@inline pub fn Utf8TypedPath.is_relative(p: Utf8TypedPath) -> bool { !p.is_absolute() }
+@inline pub fn Utf8TypedPath.has_root(p: Utf8TypedPath) -> bool { match p { .Unix(u) => u.has_root(), .Windows(w) => w.has_root() } }
+@inline pub fn Utf8TypedPath.is_valid(p: Utf8TypedPath) -> bool { match p { .Unix(u) => u.is_valid(), .Windows(w) => w.is_valid() } }
+@inline pub fn Utf8TypedPath.file_name(p: Utf8TypedPath) -> Option<view str> { match p { .Unix(u) => u.file_name(), .Windows(w) => w.file_name() } }
+@inline pub fn Utf8TypedPath.file_stem(p: Utf8TypedPath) -> Option<view str> { match p { .Unix(u) => u.file_stem(), .Windows(w) => w.file_stem() } }
+@inline pub fn Utf8TypedPath.extension(p: Utf8TypedPath) -> Option<view str> { match p { .Unix(u) => u.extension(), .Windows(w) => w.extension() } }
+
+@inline
+pub fn Utf8TypedPath.parent(p: Utf8TypedPath) -> Option<Utf8TypedPath> {
+    match p {
+        .Unix(u) => match u.parent() { .Some(par) => .Some(.Unix(par)), .None => .None },
+        .Windows(w) => match w.parent() { .Some(par) => .Some(.Windows(par)), .None => .None },
+    }
+}
+
+@inline
+pub fn Utf8TypedPath.normalize(p: Utf8TypedPath) -> Utf8TypedPathBuf {
+    match p {
+        .Unix(u) => Utf8TypedPathBuf { kind: .Unix, inner: u.normalize().into_string() },
+        .Windows(w) => Utf8TypedPathBuf { kind: .Windows, inner: w.normalize().into_string() },
+    }
+}
+
+@inline
+pub fn Utf8TypedPath.join(p: Utf8TypedPath, other: view str) -> Utf8TypedPathBuf {
+    match p {
+        .Unix(u) => Utf8TypedPathBuf { kind: .Unix, inner: u.join(Utf8UnixPath.new(other)).into_string() },
+        .Windows(w) => Utf8TypedPathBuf { kind: .Windows, inner: w.join(Utf8WindowsPath.new(other)).into_string() },
+    }
+}
+
+@inline
+pub fn Utf8TypedPath.join_checked(p: Utf8TypedPath, other: view str) -> Utf8TypedPathBuf fails { CheckedPathError } {
+    match p {
+        .Unix(u) => Utf8TypedPathBuf { kind: .Unix, inner: u.join_checked(Utf8UnixPath.new(other))?.into_string() },
+        .Windows(w) => Utf8TypedPathBuf { kind: .Windows, inner: w.join_checked(Utf8WindowsPath.new(other))?.into_string() },
+    }
+}
+
+@inline
+pub fn Utf8TypedPath.with_unix_encoding(p: Utf8TypedPath) -> Utf8TypedPathBuf {
+    match p {
+        .Unix(u) => Utf8TypedPathBuf { kind: .Unix, inner: u.as_str().to_owned() },
+        .Windows(w) => Utf8TypedPathBuf { kind: .Unix, inner: w.with_unix_encoding().into_string() },
+    }
+}
+
+@inline
+pub fn Utf8TypedPath.with_windows_encoding(p: Utf8TypedPath) -> Utf8TypedPathBuf {
+    match p {
+        .Unix(u) => Utf8TypedPathBuf { kind: .Windows, inner: u.with_windows_encoding().into_string() },
+        .Windows(w) => Utf8TypedPathBuf { kind: .Windows, inner: w.as_str().to_owned() },
+    }
+}
+
+impl std.Eq for Utf8TypedPath {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Unix(ua) => match b { .Unix(ub) => ua == ub, _ => false },
+            .Windows(wa) => match b { .Windows(wb) => wa == wb, _ => false },
+        }
+    }
+}
+
+/// Owned UTF-8 runtime-dispatched path buffer (`Unix` or `Windows`, mirrors `typed_path::Utf8TypedPathBuf`).
+pub struct Utf8TypedPathBuf {
+    priv kind: PathType,
+    priv inner: str,
+}
+
+@inline pub fn Utf8TypedPathBuf.from_unix(move s: str) -> Utf8TypedPathBuf { Utf8TypedPathBuf { kind: .Unix, inner: move s } }
+@inline pub fn Utf8TypedPathBuf.from_windows(move s: str) -> Utf8TypedPathBuf { Utf8TypedPathBuf { kind: .Windows, inner: move s } }
+
+@inline
+pub fn Utf8TypedPathBuf.to_path(p: Utf8TypedPathBuf) -> Utf8TypedPath {
+    match p.kind {
+        .Unix => .Unix(Utf8UnixPath.new(p.inner)),
+        .Windows => .Windows(Utf8WindowsPath.new(p.inner)),
+    }
+}
+
+@inline pub fn Utf8TypedPathBuf.as_str(p: Utf8TypedPathBuf) -> view str { p.inner }
+@inline pub fn Utf8TypedPathBuf.is_unix(p: Utf8TypedPathBuf) -> bool { p.kind is .Unix }
+@inline pub fn Utf8TypedPathBuf.is_windows(p: Utf8TypedPathBuf) -> bool { p.kind is .Windows }
+
+impl std.Eq for Utf8TypedPathBuf {
+    fn eq(a: Self, b: Self) -> bool { a.to_path() == b.to_path() }
+}

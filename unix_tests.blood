@@ -1,0 +1,414 @@
+/// Comprehensive unit test suite for Unix paths (`UnixPath`, `UnixPathBuf`,
+/// `UnixComponent`, `UnixComponents`, `UnixAncestors`), porting all upstream
+/// `typed-path 0.13.0` Unix parser, component, push, push_checked, metadata,
+/// normalization, and encoding conversion tests.
+namespace typed_path
+
+priv fn collect_unix_front(path: [u8]) -> Vec<UnixComponent> {
+    let comps: UnixComponents = UnixComponents.new(path)
+    let spans: Vec<UnixCompSpan> = []
+    while comps.next_span() is .Some(sp) {
+        spans.push(sp)
+    }
+    let out: Vec<UnixComponent> = []
+    let i: u64 = 0u64
+    while i < spans.len() {
+        out.push(unix_component_from_span(path, spans[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn collect_unix_back_rev(path: [u8]) -> Vec<UnixComponent> {
+    let comps: UnixComponents = UnixComponents.new(path)
+    let rev: Vec<UnixCompSpan> = []
+    while comps.next_back_span() is .Some(sp) {
+        rev.push(sp)
+    }
+    let out: Vec<UnixComponent> = []
+    let i: u64 = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(unix_component_from_span(path, rev[i]))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `unix/non_utf8/components/parser.rs` Tests
+// ---------------------------------------------------------------------------
+
+test "unix_parser_trailing_separators_front_and_back" {
+    let f: UnixComponents = UnixComponents.new(b"a/b/c///")
+    assert f.next() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(f.as_bytes(), b"b/c///")
+    assert f.next() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(f.as_bytes(), b"c///")
+    assert f.next() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(f.as_bytes(), b"")
+    assert f.next().is_none()
+
+    let b: UnixComponents = UnixComponents.new(b"a/b/c///")
+    assert b.next_back() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(b.as_bytes(), b"a/b")
+    assert b.next_back() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(b.as_bytes(), b"a")
+    assert b.next_back() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(b.as_bytes(), b"")
+    assert b.next_back().is_none()
+}
+
+test "unix_parser_trailing_cur_dir_front_and_back" {
+    let f: UnixComponents = UnixComponents.new(b"a/b/c/.")
+    assert f.next() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(f.as_bytes(), b"b/c/.")
+    assert f.next() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(f.as_bytes(), b"c/.")
+    assert f.next() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(f.as_bytes(), b"")
+    assert f.next().is_none()
+
+    let b: UnixComponents = UnixComponents.new(b"a/b/c/.")
+    assert b.next_back() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(b.as_bytes(), b"a/b")
+    assert b.next_back() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(b.as_bytes(), b"a")
+    assert b.next_back() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(b.as_bytes(), b"")
+    assert b.next_back().is_none()
+}
+
+test "unix_parser_relative_and_leading_cur_dir" {
+    let f: UnixComponents = UnixComponents.new(b"./a/b/c")
+    assert f.next() == .Some(.CurDir)
+    assert std.bytes.eq(f.as_bytes(), b"a/b/c")
+    assert f.next() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(f.as_bytes(), b"b/c")
+    assert f.next() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(f.as_bytes(), b"c")
+    assert f.next() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(f.as_bytes(), b"")
+    assert f.next().is_none()
+
+    let b: UnixComponents = UnixComponents.new(b"./a/b/c")
+    assert b.next_back() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(b.as_bytes(), b"./a/b")
+    assert b.next_back() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(b.as_bytes(), b"./a")
+    assert b.next_back() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(b.as_bytes(), b".")
+    assert b.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b.as_bytes(), b"")
+    assert b.next_back().is_none()
+}
+
+test "unix_parser_root_directory_front_and_back" {
+    let f: UnixComponents = UnixComponents.new(b"/a/b/c")
+    assert f.next() == .Some(.RootDir)
+    assert std.bytes.eq(f.as_bytes(), b"a/b/c")
+    assert f.next() == .Some(.Normal(b"a"))
+    assert f.next() == .Some(.Normal(b"b"))
+    assert f.next() == .Some(.Normal(b"c"))
+    assert f.next().is_none()
+
+    let b: UnixComponents = UnixComponents.new(b"/a/b/c")
+    assert b.next_back() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(b.as_bytes(), b"/a/b")
+    assert b.next_back() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(b.as_bytes(), b"/a")
+    assert b.next_back() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(b.as_bytes(), b"/")
+    assert b.next_back() == .Some(.RootDir)
+    assert std.bytes.eq(b.as_bytes(), b"")
+    assert b.next_back().is_none()
+}
+
+test "unix_parser_root_with_cur_dirs_and_repeated_slashes" {
+    let f1: UnixComponents = UnixComponents.new(b"/././.")
+    assert f1.next() == .Some(.RootDir)
+    assert std.bytes.eq(f1.as_bytes(), b"")
+    assert f1.next().is_none()
+
+    let b1: UnixComponents = UnixComponents.new(b"/././.")
+    assert b1.next_back() == .Some(.RootDir)
+    assert std.bytes.eq(b1.as_bytes(), b"")
+    assert b1.next_back().is_none()
+
+    let f2: UnixComponents = UnixComponents.new(b"//")
+    assert f2.next() == .Some(.RootDir)
+    assert f2.next().is_none()
+
+    let b2: UnixComponents = UnixComponents.new(b"//")
+    assert b2.next_back() == .Some(.RootDir)
+    assert b2.next_back().is_none()
+
+    let f3: UnixComponents = UnixComponents.new(b"/////a///.//..///")
+    assert f3.next() == .Some(.RootDir)
+    assert f3.next() == .Some(.Normal(b"a"))
+    assert f3.next() == .Some(.ParentDir)
+    assert f3.next().is_none()
+
+    let b3: UnixComponents = UnixComponents.new(b"/////a///.//..///")
+    assert b3.next_back() == .Some(.ParentDir)
+    assert b3.next_back() == .Some(.Normal(b"a"))
+    assert b3.next_back() == .Some(.RootDir)
+    assert b3.next_back().is_none()
+}
+
+test "unix_parser_parent_and_single_components" {
+    let empty_f: UnixComponents = UnixComponents.new(b"")
+    assert empty_f.next().is_none()
+    let empty_b: UnixComponents = UnixComponents.new(b"")
+    assert empty_b.next_back().is_none()
+
+    let f: UnixComponents = UnixComponents.new(b"../..")
+    assert f.next() == .Some(.ParentDir)
+    assert f.next() == .Some(.ParentDir)
+    assert f.next().is_none()
+
+    let b: UnixComponents = UnixComponents.new(b"../..")
+    assert b.next_back() == .Some(.ParentDir)
+    assert b.next_back() == .Some(.ParentDir)
+    assert b.next_back().is_none()
+
+    // Invalid filename bytes (NUL) are still parsed as Normal
+    let nul_seg: [u8; 7] = [0x61u8, 0x62u8, 0x63u8, 0x00u8, 0x64u8, 0x65u8, 0x66u8]
+    let fnul: UnixComponents = UnixComponents.new(nul_seg)
+    assert fnul.next() == .Some(.Normal(nul_seg))
+    assert fnul.next().is_none()
+    let bnul: UnixComponents = UnixComponents.new(nul_seg)
+    assert bnul.next_back() == .Some(.Normal(nul_seg))
+    assert bnul.next_back().is_none()
+
+    // Component::parse mirrors TryFrom<&[u8]>
+    assert UnixComponent.parse(b"/")? == .RootDir
+    assert UnixComponent.parse(b".")? == .CurDir
+    assert UnixComponent.parse(b"..")? == .ParentDir
+    assert UnixComponent.parse(b"file.txt")? == .Normal(b"file.txt")
+    assert UnixComponent.parse(b"dir/")? == .Normal(b"dir")
+    assert (try UnixComponent.parse(b"")) is .Err(.Empty)
+    assert (try UnixComponent.parse(b"/file")) is .Err(.MoreThanOneComponent)
+}
+
+test "unix_parser_move_front_and_move_back_helpers" {
+    let empty_bs: [u8] = b""
+    assert unix_move_front(empty_bs, 0u64, 0u64) == 0u64
+    assert std.bytes.eq(b"."[unix_move_front(b".", 0u64, 1u64)..1u64], b"")
+    assert std.bytes.eq(b"./"[unix_move_front(b"./", 0u64, 2u64)..2u64], b"")
+    assert std.bytes.eq(b"./."[unix_move_front(b"./.", 0u64, 3u64)..3u64], b"")
+    assert std.bytes.eq(b"./a"[unix_move_front(b"./a", 0u64, 3u64)..3u64], b"a")
+    assert std.bytes.eq(b".//a"[unix_move_front(b".//a", 0u64, 4u64)..4u64], b"a")
+    assert std.bytes.eq(b"././a"[unix_move_front(b"././a", 0u64, 5u64)..5u64], b"a")
+    assert std.bytes.eq(b"././.."[unix_move_front(b"././..", 0u64, 6u64)..6u64], b"..")
+    assert std.bytes.eq(b"../."[unix_move_front(b"../.", 0u64, 4u64)..4u64], b"../.")
+    assert std.bytes.eq(b"/."[unix_move_front(b"/.", 0u64, 2u64)..2u64], b"")
+
+    assert unix_move_back(empty_bs, 0u64, 0u64) == 0u64
+    assert std.bytes.eq(b"."[0u64..unix_move_back(b".", 0u64, 1u64)], b"")
+    assert std.bytes.eq(b"./"[0u64..unix_move_back(b"./", 0u64, 2u64)], b"")
+    assert std.bytes.eq(b"./."[0u64..unix_move_back(b"./.", 0u64, 3u64)], b"")
+    assert std.bytes.eq(b"a/."[0u64..unix_move_back(b"a/.", 0u64, 3u64)], b"a")
+    assert std.bytes.eq(b"a//."[0u64..unix_move_back(b"a//.", 0u64, 4u64)], b"a")
+    assert std.bytes.eq(b"a/./."[0u64..unix_move_back(b"a/./.", 0u64, 5u64)], b"a")
+    assert std.bytes.eq(b".././."[0u64..unix_move_back(b".././.", 0u64, 6u64)], b"..")
+    assert std.bytes.eq(b"./.."[0u64..unix_move_back(b"./..", 0u64, 4u64)], b"./..")
+    assert std.bytes.eq(b"/."[0u64..unix_move_back(b"/.", 0u64, 2u64)], b"")
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `unix/non_utf8.rs` push & push_checked Tests
+// ---------------------------------------------------------------------------
+
+test "unix_push_absolute_replaces_and_relative_appends" {
+    let p1: UnixPathBuf = UnixPathBuf.new()
+    p1.push(b"/abc")
+    assert std.bytes.eq(p1.as_bytes(), b"/abc")
+
+    let p2: UnixPathBuf = UnixPathBuf.from_bytes(b"some/path")
+    p2.push(b"/abc")
+    assert std.bytes.eq(p2.as_bytes(), b"/abc")
+
+    let p3: UnixPathBuf = UnixPathBuf.from_bytes(b"/some/path/")
+    p3.push(b"/abc")
+    assert std.bytes.eq(p3.as_bytes(), b"/abc")
+
+    let r1: UnixPathBuf = UnixPathBuf.new()
+    r1.push(b"abc")
+    assert std.bytes.eq(r1.as_bytes(), b"abc")
+
+    let r2: UnixPathBuf = UnixPathBuf.from_bytes(b"some/path")
+    r2.push(b"abc")
+    assert std.bytes.eq(r2.as_bytes(), b"some/path/abc")
+
+    let r3: UnixPathBuf = UnixPathBuf.from_bytes(b"some/path/")
+    r3.push(b"abc")
+    assert std.bytes.eq(r3.as_bytes(), b"some/path/abc")
+
+    // Empty push is a no-op
+    r3.push(b"")
+    assert std.bytes.eq(r3.as_bytes(), b"some/path/abc")
+}
+
+test "unix_push_checked_rejects_root_nul_and_traversal_atomically" {
+    // Reject absolute path
+    let p1: UnixPathBuf = UnixPathBuf.from_bytes(b"/some/path/")
+    assert (try p1.push_checked(b"/abc")) is .Err(.UnexpectedRoot)
+    assert std.bytes.eq(p1.as_bytes(), b"/some/path/")
+
+    // Reject NUL byte inside filename
+    let bad_nul: [u8; 18] = [
+        0x73u8, 0x6Fu8, 0x6Du8, 0x65u8, 0x2Fu8,
+        0x69u8, 0x6Eu8, 0x76u8, 0x61u8, 0x00u8, 0x6Cu8, 0x69u8, 0x64u8,
+        0x2Fu8, 0x70u8, 0x61u8, 0x74u8, 0x68u8,
+    ]
+    let p2: UnixPathBuf = UnixPathBuf.from_bytes(b"some/path")
+    assert (try p2.push_checked(bad_nul)) is .Err(.InvalidFilename)
+    assert std.bytes.eq(p2.as_bytes(), b"some/path")
+
+    // Reject escaping `..`
+    let p3: UnixPathBuf = UnixPathBuf.from_bytes(b"/some/path/")
+    assert (try p3.push_checked(b"..")) is .Err(.PathTraversalAttack)
+    assert (try p3.push_checked(b"a/../../b")) is .Err(.PathTraversalAttack)
+    assert std.bytes.eq(p3.as_bytes(), b"/some/path/")
+
+    // Accept non-escaping `..` and `.`
+    let p4: UnixPathBuf = UnixPathBuf.from_bytes(b"/some/path/")
+    p4.push_checked(b"abc/../def/.")?
+    assert std.bytes.eq(p4.as_bytes(), b"/some/path/abc/../def/.")
+
+    let p5: UnixPathBuf = UnixPathBuf.new()
+    p5.push_checked(b"abc/../def/.")?
+    assert std.bytes.eq(p5.as_bytes(), b"abc/../def/.")
+}
+
+// ---------------------------------------------------------------------------
+// Path Metadata, Ancestors, Dotfiles, Strip Prefix, Normalize & Conversions
+// ---------------------------------------------------------------------------
+
+test "unix_parent_and_ancestors" {
+    let p: UnixPath = UnixPath.new(b"/foo/bar")
+    let par: UnixPath = p.parent() ?? UnixPath.new(b"BAD")
+    assert std.bytes.eq(par.as_bytes(), b"/foo")
+    let gp: UnixPath = par.parent() ?? UnixPath.new(b"BAD")
+    assert std.bytes.eq(gp.as_bytes(), b"/")
+    assert gp.parent().is_none()
+
+    let anc: UnixAncestors = p.ancestors()
+    assert std.bytes.eq((anc.next() ?? UnixPath.new(b"")).as_bytes(), b"/foo/bar")
+    assert std.bytes.eq((anc.next() ?? UnixPath.new(b"")).as_bytes(), b"/foo")
+    assert std.bytes.eq((anc.next() ?? UnixPath.new(b"")).as_bytes(), b"/")
+    assert anc.next().is_none()
+
+    let rel_anc: UnixAncestors = UnixPath.new(b"../foo/bar").ancestors()
+    assert std.bytes.eq((rel_anc.next() ?? UnixPath.new(b"X")).as_bytes(), b"../foo/bar")
+    assert std.bytes.eq((rel_anc.next() ?? UnixPath.new(b"X")).as_bytes(), b"../foo")
+    assert std.bytes.eq((rel_anc.next() ?? UnixPath.new(b"X")).as_bytes(), b"..")
+    assert std.bytes.eq((rel_anc.next() ?? UnixPath.new(b"X")).as_bytes(), b"")
+    assert rel_anc.next().is_none()
+}
+
+test "unix_file_name_stem_extension_dotfiles_and_mutations" {
+    assert std.bytes.eq(UnixPath.new(b"/usr/bin/").file_name() ?? b"", b"bin")
+    assert std.bytes.eq(UnixPath.new(b"tmp/foo.txt").file_name() ?? b"", b"foo.txt")
+    assert std.bytes.eq(UnixPath.new(b"foo.txt/.").file_name() ?? b"", b"foo.txt")
+    assert std.bytes.eq(UnixPath.new(b"foo.txt/.//").file_name() ?? b"", b"foo.txt")
+    assert UnixPath.new(b"foo.txt/..").file_name().is_none()
+    assert UnixPath.new(b"/").file_name().is_none()
+    assert UnixPath.new(b"").file_name().is_none()
+    assert UnixPath.new(b".").file_name().is_none()
+    assert UnixPath.new(b"..").file_name().is_none()
+
+    // file_stem & extension edge cases
+    assert std.bytes.eq(UnixPath.new(b"foo.rs").file_stem() ?? b"", b"foo")
+    assert std.bytes.eq(UnixPath.new(b"foo.rs").extension() ?? b"", b"rs")
+    assert std.bytes.eq(UnixPath.new(b"foo.tar.gz").file_stem() ?? b"", b"foo.tar")
+    assert std.bytes.eq(UnixPath.new(b"foo.tar.gz").extension() ?? b"", b"gz")
+    assert std.bytes.eq(UnixPath.new(b".bashrc").file_stem() ?? b"", b".bashrc")
+    assert UnixPath.new(b".bashrc").extension().is_none()
+    assert std.bytes.eq(UnixPath.new(b".foo.bar").file_stem() ?? b"", b".foo")
+    assert std.bytes.eq(UnixPath.new(b".foo.bar").extension() ?? b"", b"bar")
+    assert std.bytes.eq(UnixPath.new(b"foo.").file_stem() ?? b"", b"foo")
+    assert std.bytes.eq(UnixPath.new(b"foo.").extension() ?? b"X", b"")
+    assert std.bytes.eq(UnixPath.new(b"..foo").file_stem() ?? b"", b".")
+    assert std.bytes.eq(UnixPath.new(b"..foo").extension() ?? b"", b"foo")
+    assert std.bytes.eq(UnixPath.new(b"...").file_stem() ?? b"", b"..")
+    assert std.bytes.eq(UnixPath.new(b"...").extension() ?? b"X", b"")
+    assert std.bytes.eq(UnixPath.new(b"noext").file_stem() ?? b"", b"noext")
+    assert UnixPath.new(b"noext").extension().is_none()
+
+    // with_file_name & set_file_name
+    assert std.bytes.eq(UnixPath.new(b"/tmp/foo.txt").with_file_name(b"bar.txt").as_bytes(), b"/tmp/bar.txt")
+    assert std.bytes.eq(UnixPath.new(b"/tmp").with_file_name(b"var").as_bytes(), b"/var")
+    assert std.bytes.eq(UnixPath.new(b"/").with_file_name(b"bar").as_bytes(), b"/bar")
+
+    // with_extension & set_extension (including trailing slash discard!)
+    assert std.bytes.eq(UnixPath.new(b"foo.rs").with_extension(b"txt").as_bytes(), b"foo.txt")
+    assert std.bytes.eq(UnixPath.new(b"foo.tar.gz").with_extension(b"").as_bytes(), b"foo.tar")
+    assert std.bytes.eq(UnixPath.new(b"foo.tar.gz").with_extension(b"xz").as_bytes(), b"foo.tar.xz")
+    assert std.bytes.eq(UnixPath.new(b"/feel/the.force/").with_extension(b"dark_side").as_bytes(), b"/feel/the.dark_side")
+    assert std.bytes.eq(UnixPath.new(b".bashrc").with_extension(b"bak").as_bytes(), b".bashrc.bak")
+    let root_buf: UnixPathBuf = UnixPathBuf.from_bytes(b"/")
+    assert !root_buf.set_extension(b"txt")
+    assert std.bytes.eq(root_buf.as_bytes(), b"/")
+}
+
+test "unix_strip_prefix_starts_with_ends_with" {
+    let p: UnixPath = UnixPath.new(b"/test/haha/foo.txt")
+    assert std.bytes.eq(p.strip_prefix(UnixPath.new(b"/"))?.as_bytes(), b"test/haha/foo.txt")
+    assert std.bytes.eq(p.strip_prefix(UnixPath.new(b"/test"))?.as_bytes(), b"haha/foo.txt")
+    assert std.bytes.eq(p.strip_prefix(UnixPath.new(b"/test/"))?.as_bytes(), b"haha/foo.txt")
+    assert std.bytes.eq(p.strip_prefix(UnixPath.new(b"/test/haha/foo.txt"))?.as_bytes(), b"")
+    assert std.bytes.eq(p.strip_prefix(UnixPath.new(b"/test/haha/foo.txt/"))?.as_bytes(), b"")
+    assert (try p.strip_prefix(UnixPath.new(b"test"))) is .Err(_)
+    assert (try p.strip_prefix(UnixPath.new(b"/haha"))) is .Err(_)
+
+    let ep: UnixPath = UnixPath.new(b"/etc/passwd")
+    assert ep.starts_with(UnixPath.new(b"/etc"))
+    assert ep.starts_with(UnixPath.new(b"/etc/"))
+    assert ep.starts_with(UnixPath.new(b"/etc/passwd"))
+    assert ep.starts_with(UnixPath.new(b"/etc/passwd///"))
+    assert !ep.starts_with(UnixPath.new(b"/e"))
+    assert !ep.starts_with(UnixPath.new(b"/etc/passwd.txt"))
+    assert !UnixPath.new(b"/etc/foo.rs").starts_with(UnixPath.new(b"/etc/foo"))
+
+    let rp: UnixPath = UnixPath.new(b"/etc/resolv.conf")
+    assert rp.ends_with(UnixPath.new(b"resolv.conf"))
+    assert rp.ends_with(UnixPath.new(b"etc/resolv.conf"))
+    assert rp.ends_with(UnixPath.new(b"/etc/resolv.conf"))
+    assert !rp.ends_with(UnixPath.new(b"/resolv.conf"))
+    assert !rp.ends_with(UnixPath.new(b"conf"))
+}
+
+test "unix_normalize_and_with_windows_encoding" {
+    assert std.bytes.eq(UnixPath.new(b"foo/bar//baz/./asdf/quux/..").normalize().as_bytes(), b"foo/bar/baz/asdf")
+    assert std.bytes.eq(UnixPath.new(b"/../foo").normalize().as_bytes(), b"/foo")
+    assert std.bytes.eq(UnixPath.new(b"../foo/..").normalize().as_bytes(), b"")
+    assert std.bytes.eq(UnixPath.new(b".").normalize().as_bytes(), b"")
+    assert std.bytes.eq(UnixPath.new(b"///").normalize().as_bytes(), b"/")
+    assert std.bytes.eq(UnixPath.new(b"").normalize().as_bytes(), b"")
+    assert std.bytes.eq(UnixPath.new(b"/a/b/c/../../d/./e").normalize().as_bytes(), b"/a/d/e")
+
+    // Long >64B path exercising AVX2/NEON u8x32/u8x16 SIMD loops
+    let long_p: UnixPath = UnixPath.new(b"/very/long/repository/architecture/packages/submodules/components/../../core/./services/api_handler_v2.blood")
+    assert std.bytes.eq(
+        long_p.normalize().as_bytes(),
+        b"/very/long/repository/architecture/packages/core/services/api_handler_v2.blood",
+    )
+    assert long_p.is_valid()
+    assert std.bytes.eq(long_p.extension() ?? b"", b"blood")
+    assert collect_unix_front(long_p.as_bytes()) == collect_unix_back_rev(long_p.as_bytes())
+
+    // Unix -> Windows encoding conversion
+    assert std.bytes.eq(UnixPath.new(b"/tmp/foo.txt").with_windows_encoding().as_bytes(), b"\\tmp\\foo.txt")
+    assert std.bytes.eq(UnixPath.new(b"tmp/foo.txt").to_windows().as_bytes(), b"tmp\\foo.txt")
+    assert std.bytes.eq(UnixPath.new(b"/tmp/foo.txt").with_windows_encoding_checked()?.as_bytes(), b"\\tmp\\foo.txt")
+    assert (try UnixPath.new(b"/|invalid|/foo.txt").with_windows_encoding_checked()) is .Err(.InvalidFilename)
+    assert (try UnixPath.new(b"/path/c:/foo.txt").with_windows_encoding_checked()) is .Err(.UnexpectedPrefix)
+
+    // Component-based equality & hash
+    let a: UnixPath = UnixPath.new(b"/a//b/./c/")
+    let b: UnixPath = UnixPath.new(b"/a/b/c")
+    assert a == b
+    assert std.Hash.hash(a) == std.Hash.hash(b)
+    assert UnixPath.new(b"/a/b") < UnixPath.new(b"/a/c")
+}

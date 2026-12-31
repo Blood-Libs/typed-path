@@ -1,0 +1,554 @@
+/// Comprehensive unit test suite for Windows paths (`WindowsPath`, `WindowsPathBuf`,
+/// `WindowsPrefix`, `WindowsPrefixComponent`, `WindowsComponent`, `WindowsComponents`),
+/// porting all upstream `typed-path 0.13.0` Windows parser, prefix, verbatim
+/// non-normalization, primary/alternate separator, push, push_checked, absolutize,
+/// normalize, and encoding conversion tests.
+namespace typed_path
+
+priv fn expect_prefix_kind(comp: Option<WindowsComponent>) -> WindowsPrefix {
+    match comp {
+        .Some(.Prefix(p)) => p.kind(),
+        _ => {
+            assert false
+            .Disk(0u8)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `windows/non_utf8/components/parser.rs` Prefix Tests
+// ---------------------------------------------------------------------------
+
+test "windows_prefix_all_six_kinds_and_lengths" {
+    let p_verb: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"\\\\?\\pictures")?
+    assert std.bytes.eq(p_verb.as_bytes(), b"\\\\?\\pictures")
+    assert p_verb.kind() == .Verbatim(b"pictures")
+    assert p_verb.kind().len() == 12u64
+    assert p_verb.kind().is_verbatim()
+
+    let p_vunc: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"\\\\?\\UNC\\server\\share")?
+    assert std.bytes.eq(p_vunc.as_bytes(), b"\\\\?\\UNC\\server\\share")
+    assert p_vunc.kind() == .VerbatimUNC { server: b"server", share: b"share" }
+    assert p_vunc.kind().len() == 20u64
+    assert p_vunc.kind().is_verbatim()
+
+    let p_vunc_noshare: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"\\\\?\\UNC\\server")?
+    assert p_vunc_noshare.kind() == .VerbatimUNC { server: b"server", share: b"" }
+    assert p_vunc_noshare.kind().len() == 14u64
+
+    let p_vdisk: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"\\\\?\\c:")?
+    assert std.bytes.eq(p_vdisk.as_bytes(), b"\\\\?\\c:")
+    assert p_vdisk.kind() == .VerbatimDisk(0x43u8) // 'C'
+    assert p_vdisk.kind().len() == 6u64
+    assert p_vdisk.kind().is_verbatim()
+
+    let p_dev: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"\\\\.\\BrainInterface")?
+    assert std.bytes.eq(p_dev.as_bytes(), b"\\\\.\\BrainInterface")
+    assert p_dev.kind() == .DeviceNS(b"BrainInterface")
+    assert p_dev.kind().len() == 18u64
+    assert !p_dev.kind().is_verbatim()
+
+    let p_unc: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"\\\\server\\share")?
+    assert std.bytes.eq(p_unc.as_bytes(), b"\\\\server\\share")
+    assert p_unc.kind() == .UNC { server: b"server", share: b"share" }
+    assert p_unc.kind().len() == 14u64
+    assert !p_unc.kind().is_verbatim()
+
+    let p_disk: WindowsPrefixComponent = WindowsPrefixComponent.parse(b"c:")?
+    assert std.bytes.eq(p_disk.as_bytes(), b"c:")
+    assert p_disk.kind() == .Disk(0x43u8) // 'C'
+    assert p_disk.kind().len() == 2u64
+    assert !p_disk.kind().is_verbatim()
+
+    // Case-insensitive disk prefix equality (`c:` == `C:`)
+    assert p_disk == WindowsPrefixComponent.parse(b"C:")?
+
+    // Reject non-prefix or trailing components
+    assert (try WindowsPrefixComponent.parse(b"")) is .Err(.NotAPrefix)
+    assert (try WindowsPrefixComponent.parse(b"hello")) is .Err(.NotAPrefix)
+    assert (try WindowsPrefixComponent.parse(b"\\")) is .Err(.NotAPrefix)
+    assert (try WindowsPrefixComponent.parse(b"1:")) is .Err(.NotAPrefix)
+    assert (try WindowsPrefixComponent.parse(b"C:\\path")) is .Err(.MoreThanOneComponent)
+}
+
+test "windows_prefix_verbatim_exact_vs_mixed_separators" {
+    // Exact `\\?\` disables `/` as a separator!
+    let c1: WindowsComponents = WindowsComponents.new(b"\\\\?\\UNC\\server/share")
+    assert expect_prefix_kind(c1.next()) == .VerbatimUNC { server: b"server/share", share: b"" }
+    assert c1.next().is_none()
+
+    // Exact `\\?\UNC/server\share` fails VerbatimUNC (because `/` is NOT a separator under `\\?\`),
+    // so it parses as Verbatim("UNC/server") + RootDir + Normal("share")!
+    let c2: WindowsComponents = WindowsComponents.new(b"\\\\?\\UNC/server\\share")
+    assert expect_prefix_kind(c2.next()) == .Verbatim(b"UNC/server")
+    assert c2.next() == .Some(.RootDir)
+    assert c2.next() == .Some(.Normal(b"share"))
+    assert c2.next().is_none()
+
+    // Non-exact `\\?/` ALLOWS `/` as separator
+    let c3: WindowsComponents = WindowsComponents.new(b"\\\\?/UNC\\server\\share")
+    assert expect_prefix_kind(c3.next()) == .VerbatimUNC { server: b"server", share: b"share" }
+    assert c3.next().is_none()
+
+    let c4: WindowsComponents = WindowsComponents.new(b"\\/?\\UNC\\server\\share")
+    assert expect_prefix_kind(c4.next()) == .VerbatimUNC { server: b"server", share: b"share" }
+
+    // Verbatim includes `/` as part of name
+    let c5: WindowsComponents = WindowsComponents.new(b"\\\\?\\some/name")
+    assert expect_prefix_kind(c5.next()) == .Verbatim(b"some/name")
+    assert c5.next().is_none()
+
+    // Blank verbatim `\\?\\hello` (stdlib variation 4)
+    let c6: WindowsComponents = WindowsComponents.new(b"\\\\?\\\\hello")
+    assert expect_prefix_kind(c6.next()) == .Verbatim(b"")
+    assert c6.next() == .Some(.RootDir)
+    assert c6.next() == .Some(.Normal(b"hello"))
+    assert c6.next().is_none()
+
+    // Reverse iteration on blank verbatim `\\?\\hello`
+    let c6b: WindowsComponents = WindowsComponents.new(b"\\\\?\\\\hello")
+    assert c6b.next_back() == .Some(.Normal(b"hello"))
+    assert c6b.next_back() == .Some(.RootDir)
+    assert expect_prefix_kind(c6b.next_back()) == .Verbatim(b"")
+    assert c6b.next_back().is_none()
+
+    // UNC server-only with and without trailing slash
+    let u1: WindowsComponents = WindowsComponents.new(b"\\\\server")
+    assert expect_prefix_kind(u1.next()) == .UNC { server: b"server", share: b"" }
+    assert u1.next().is_none()
+
+    let u2: WindowsComponents = WindowsComponents.new(b"\\\\server\\")
+    assert expect_prefix_kind(u2.next()) == .UNC { server: b"server", share: b"" }
+    assert std.bytes.eq(u2.as_bytes(), b"")
+    assert u2.next().is_none()
+
+    // UNC with mixed separators
+    let u3: WindowsComponents = WindowsComponents.new(b"/\\server/share\\hello")
+    assert expect_prefix_kind(u3.next()) == .UNC { server: b"server", share: b"share" }
+    assert std.bytes.eq(u3.as_bytes(), b"\\hello")
+    assert u3.next() == .Some(.RootDir)
+    assert u3.next() == .Some(.Normal(b"hello"))
+    assert u3.next().is_none()
+
+    // DeviceNS with mixed separators
+    let d1: WindowsComponents = WindowsComponents.new(b"\\\\./COM42\\hello")
+    assert expect_prefix_kind(d1.next()) == .DeviceNS(b"COM42")
+    assert std.bytes.eq(d1.as_bytes(), b"\\hello")
+    assert d1.next() == .Some(.RootDir)
+    assert d1.next() == .Some(.Normal(b"hello"))
+    assert d1.next().is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Verbatim Non-Normalization Front & Back Tests (`with_no_normalization`)
+// ---------------------------------------------------------------------------
+
+test "windows_verbatim_retains_cur_dir_front_and_back" {
+    // 1. VerbatimUNC: `\\?\UNC\server\share\.`
+    let f1: WindowsComponents = WindowsComponents.new(b"\\\\?\\UNC\\server\\share\\.")
+    assert expect_prefix_kind(f1.next()) == .VerbatimUNC { server: b"server", share: b"share" }
+    assert std.bytes.eq(f1.as_bytes(), b"\\.")
+    assert f1.next() == .Some(.RootDir)
+    assert std.bytes.eq(f1.as_bytes(), b".")
+    assert f1.next() == .Some(.CurDir)
+    assert std.bytes.eq(f1.as_bytes(), b"")
+    assert f1.next().is_none()
+
+    let b1: WindowsComponents = WindowsComponents.new(b"\\\\?\\UNC\\server\\share\\.")
+    assert b1.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b1.as_bytes(), b"\\\\?\\UNC\\server\\share\\")
+    assert b1.next_back() == .Some(.RootDir)
+    assert std.bytes.eq(b1.as_bytes(), b"\\\\?\\UNC\\server\\share")
+    assert expect_prefix_kind(b1.next_back()) == .VerbatimUNC { server: b"server", share: b"share" }
+    assert std.bytes.eq(b1.as_bytes(), b"")
+    assert b1.next_back().is_none()
+
+    // 2. VerbatimDisk: `\\?\C:.\.\.`
+    let f2: WindowsComponents = WindowsComponents.new(b"\\\\?\\C:.\\.\\.")
+    assert expect_prefix_kind(f2.next()) == .VerbatimDisk(0x43u8)
+    assert std.bytes.eq(f2.as_bytes(), b".\\.\\.")
+    assert f2.next() == .Some(.CurDir)
+    assert std.bytes.eq(f2.as_bytes(), b".\\.")
+    assert f2.next() == .Some(.CurDir)
+    assert std.bytes.eq(f2.as_bytes(), b".")
+    assert f2.next() == .Some(.CurDir)
+    assert std.bytes.eq(f2.as_bytes(), b"")
+    assert f2.next().is_none()
+
+    let b2: WindowsComponents = WindowsComponents.new(b"\\\\?\\C:.\\.\\.")
+    assert b2.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b2.as_bytes(), b"\\\\?\\C:.\\.")
+    assert b2.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b2.as_bytes(), b"\\\\?\\C:.")
+    assert b2.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b2.as_bytes(), b"\\\\?\\C:")
+    assert expect_prefix_kind(b2.next_back()) == .VerbatimDisk(0x43u8)
+    assert std.bytes.eq(b2.as_bytes(), b"")
+    assert b2.next_back().is_none()
+
+    // 3. Verbatim: `\\?\pictures\.\.`
+    let f3: WindowsComponents = WindowsComponents.new(b"\\\\?\\pictures\\.\\.")
+    assert expect_prefix_kind(f3.next()) == .Verbatim(b"pictures")
+    assert f3.next() == .Some(.RootDir)
+    assert f3.next() == .Some(.CurDir)
+    assert f3.next() == .Some(.CurDir)
+    assert f3.next().is_none()
+
+    let b3: WindowsComponents = WindowsComponents.new(b"\\\\?\\pictures\\.\\.")
+    assert b3.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b3.as_bytes(), b"\\\\?\\pictures\\.")
+    assert b3.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(b3.as_bytes(), b"\\\\?\\pictures\\")
+    assert b3.next_back() == .Some(.RootDir)
+    assert std.bytes.eq(b3.as_bytes(), b"\\\\?\\pictures")
+    assert expect_prefix_kind(b3.next_back()) == .Verbatim(b"pictures")
+    assert std.bytes.eq(b3.as_bytes(), b"")
+    assert b3.next_back().is_none()
+
+    // 4. Verbatim with `.` as value and repeated backslashes (`\\?\.\\\hello\\\.\\\again`)
+    let f4: WindowsComponents = WindowsComponents.new(b"\\\\?\\.\\\\\\hello\\\\\\.\\\\\\again")
+    assert expect_prefix_kind(f4.next()) == .Verbatim(b".")
+    assert f4.next() == .Some(.RootDir)
+    assert f4.next() == .Some(.Normal(b"hello"))
+    assert f4.next() == .Some(.CurDir)
+    assert f4.next() == .Some(.Normal(b"again"))
+    assert f4.next().is_none()
+}
+
+test "windows_primary_and_alternate_separators_front_and_back" {
+    // Primary `\`
+    let fp: WindowsComponents = WindowsComponents.new(b"C:\\\\\\\\a\\\\\\.\\\\..\\\\\\")
+    assert expect_prefix_kind(fp.next()) == .Disk(0x43u8)
+    assert fp.next() == .Some(.RootDir)
+    assert fp.next() == .Some(.Normal(b"a"))
+    assert fp.next() == .Some(.ParentDir)
+    assert fp.next().is_none()
+
+    let bp: WindowsComponents = WindowsComponents.new(b"C:\\\\\\\\a\\\\\\.\\\\..\\\\\\")
+    assert bp.next_back() == .Some(.ParentDir)
+    assert bp.next_back() == .Some(.Normal(b"a"))
+    assert bp.next_back() == .Some(.RootDir)
+    assert expect_prefix_kind(bp.next_back()) == .Disk(0x43u8)
+    assert bp.next_back().is_none()
+
+    // Alternate `/`
+    let fa: WindowsComponents = WindowsComponents.new(b"./a/b/c")
+    assert fa.next() == .Some(.CurDir)
+    assert fa.next() == .Some(.Normal(b"a"))
+    assert fa.next() == .Some(.Normal(b"b"))
+    assert fa.next() == .Some(.Normal(b"c"))
+    assert fa.next().is_none()
+
+    let ba: WindowsComponents = WindowsComponents.new(b"./a/b/c")
+    assert ba.next_back() == .Some(.Normal(b"c"))
+    assert std.bytes.eq(ba.as_bytes(), b"./a/b")
+    assert ba.next_back() == .Some(.Normal(b"b"))
+    assert std.bytes.eq(ba.as_bytes(), b"./a")
+    assert ba.next_back() == .Some(.Normal(b"a"))
+    assert std.bytes.eq(ba.as_bytes(), b".")
+    assert ba.next_back() == .Some(.CurDir)
+    assert std.bytes.eq(ba.as_bytes(), b"")
+    assert ba.next_back().is_none()
+
+    // Disk with CurDir (`C:.` and `C:.\`)
+    let cd: WindowsComponents = WindowsComponents.new(b"C:.\\")
+    assert expect_prefix_kind(cd.next()) == .Disk(0x43u8)
+    assert cd.next() == .Some(.CurDir)
+    assert cd.next().is_none()
+
+    // `\\` alone is RootDir, NOT UNC
+    let dbl: WindowsComponents = WindowsComponents.new(b"\\\\")
+    assert dbl.next() == .Some(.RootDir)
+    assert dbl.next().is_none()
+}
+
+// ---------------------------------------------------------------------------
+// `is_absolute`, `has_root`, `has_physical_root`, `has_implicit_root`
+// ---------------------------------------------------------------------------
+
+test "windows_is_absolute_and_has_root_exact_rules" {
+    // Disk
+    assert WindowsPath.new(b"C:\\some\\path").is_absolute()
+    assert WindowsPath.new(b"C:/some/path").is_absolute()
+    assert WindowsPath.new(b"C:\\").is_absolute()
+    assert !WindowsPath.new(b"C:some\\path").is_absolute()
+    assert !WindowsPath.new(b"C:").is_absolute()
+    assert WindowsPath.new(b"C:\\").has_root()
+    assert !WindowsPath.new(b"C:some\\path").has_root()
+    assert !WindowsPath.new(b"C:").has_root()
+
+    // Root without prefix
+    assert !WindowsPath.new(b"\\some\\path").is_absolute()
+    assert WindowsPath.new(b"\\some\\path").has_root()
+    assert WindowsPath.new(b"\\some\\path").components().has_physical_root()
+    assert !WindowsPath.new(b"\\some\\path").components().has_implicit_root()
+
+    // UNC (complete vs server-only)
+    assert WindowsPath.new(b"\\\\some.server\\share").is_absolute()
+    assert !WindowsPath.new(b"\\\\some.server").is_absolute()
+    assert WindowsPath.new(b"\\\\some.server\\share").has_root()
+    assert WindowsPath.new(b"\\\\some.server").has_root()
+    assert WindowsPath.new(b"\\\\some.server\\share").components().has_implicit_root()
+
+    // VerbatimUNC
+    assert WindowsPath.new(b"\\\\?\\UNC\\server\\share").is_absolute()
+    assert !WindowsPath.new(b"\\\\?\\UNC\\server").is_absolute()
+    assert WindowsPath.new(b"\\\\?\\UNC\\server").has_root()
+
+    // VerbatimDisk
+    assert WindowsPath.new(b"\\\\?\\C:\\foo").is_absolute()
+    assert !WindowsPath.new(b"\\\\?\\C:foo").is_absolute()
+    assert WindowsPath.new(b"\\\\?\\C:\\").has_root()
+    assert !WindowsPath.new(b"\\\\?\\C:").has_root()
+
+    // Verbatim & DeviceNS
+    assert WindowsPath.new(b"\\\\?\\pictures\\cat").is_absolute()
+    assert !WindowsPath.new(b"\\\\?\\pictures").is_absolute()
+    assert WindowsPath.new(b"\\\\?\\pictures").has_root()
+    assert !WindowsPath.new(b"\\\\?\\pictures").components().has_physical_root()
+    assert WindowsPath.new(b"\\\\?\\pictures").components().has_implicit_root()
+
+    assert WindowsPath.new(b"\\\\.\\COM1\\sub").is_absolute()
+    assert !WindowsPath.new(b"\\\\.\\COM1").is_absolute()
+    assert WindowsPath.new(b"\\\\.\\COM1").has_root()
+}
+
+// ---------------------------------------------------------------------------
+// Push, Join, Push-Checked & Normalize (Exact `typed-path 0.13.0` Parity)
+// ---------------------------------------------------------------------------
+
+test "windows_push_and_join_exact_0_13_0_rules" {
+    // Absolute or prefix replaces entire path
+    assert std.bytes.eq(WindowsPath.new(b"C:\\foo").join(WindowsPath.new(b"D:\\bar")).as_bytes(), b"D:\\bar")
+    assert std.bytes.eq(WindowsPath.new(b"C:\\foo").join(WindowsPath.new(b"D:bar")).as_bytes(), b"D:bar")
+    assert std.bytes.eq(WindowsPath.new(b"C:\\foo").join(WindowsPath.new(b"\\\\srv\\shr")).as_bytes(), b"\\\\srv\\shr")
+
+    // Root without prefix replaces everything after prefix
+    assert std.bytes.eq(WindowsPath.new(b"C:\\foo\\bar").join(WindowsPath.new(b"\\baz")).as_bytes(), b"C:\\baz")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:\\foo").join(WindowsPath.new(b"\\baz")).as_bytes(), b"\\\\?\\C:\\baz")
+    assert std.bytes.eq(WindowsPath.new(b"foo\\bar").join(WindowsPath.new(b"\\baz")).as_bytes(), b"\\baz")
+
+    // Disk-relative join (`C:` + `foo` -> `C:foo`, NOT `C:\foo`!)
+    assert std.bytes.eq(WindowsPath.new(b"C:").join(WindowsPath.new(b"foo")).as_bytes(), b"C:foo")
+    assert std.bytes.eq(WindowsPath.new(b"C:foo").join(WindowsPath.new(b"bar")).as_bytes(), b"C:foo\\bar")
+
+    // Disk/UNC/Verbatim fold `.` and `..` in `typed-path 0.13.0` `WindowsEncoding::push`
+    assert std.bytes.eq(WindowsPath.new(b"C:\\foo\\bar").join(WindowsPath.new(b"..\\baz")).as_bytes(), b"C:\\foo\\baz")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\server\\share\\a").join(WindowsPath.new(b"..\\b")).as_bytes(), b"\\\\server\\share\\b")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\pictures\\a").join(WindowsPath.new(b"..\\b")).as_bytes(), b"\\\\?\\pictures\\b")
+
+    // VerbatimDisk / DeviceNS append raw relative path
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:\\foo").join(WindowsPath.new(b"bar")).as_bytes(), b"\\\\?\\C:\\foo\\bar")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:").join(WindowsPath.new(b"foo")).as_bytes(), b"\\\\?\\C:\\foo")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\.\\COM1").join(WindowsPath.new(b"sub")).as_bytes(), b"\\\\.\\COM1\\sub")
+
+    // Plain relative join
+    assert std.bytes.eq(WindowsPath.new(b"some\\path").join(WindowsPath.new(b"abc")).as_bytes(), b"some\\path\\abc")
+    assert std.bytes.eq(WindowsPath.new(b"some\\path\\").join(WindowsPath.new(b"abc")).as_bytes(), b"some\\path\\abc")
+}
+
+test "windows_push_checked_upstream_tests" {
+    // Reject root
+    let p1: WindowsPathBuf = WindowsPathBuf.from_bytes(b"\\some\\path\\")
+    assert (try p1.push_checked(b"\\abc")) is .Err(.UnexpectedRoot)
+    assert std.bytes.eq(p1.as_bytes(), b"\\some\\path\\")
+
+    // Reject embedded prefix
+    let p2: WindowsPathBuf = WindowsPathBuf.from_bytes(b"some\\path")
+    assert (try p2.push_checked(b"C:abc")) is .Err(.UnexpectedPrefix)
+    assert std.bytes.eq(p2.as_bytes(), b"some\\path")
+
+    // Reject disallowed Windows chars (`|`, `<`, `>`, `*`, `?`, `"`, `:`, `\0`)
+    let p3: WindowsPathBuf = WindowsPathBuf.from_bytes(b"some\\path")
+    assert (try p3.push_checked(b"some\\inva|lid\\path")) is .Err(.InvalidFilename)
+    assert (try p3.push_checked(b"foo\\bar*baz")) is .Err(.InvalidFilename)
+    assert (try p3.push_checked(b"foo\\a<b")) is .Err(.InvalidFilename)
+    assert std.bytes.eq(p3.as_bytes(), b"some\\path")
+
+    // Reject path traversal
+    let p4: WindowsPathBuf = WindowsPathBuf.from_bytes(b"\\some\\path\\")
+    assert (try p4.push_checked(b"..")) is .Err(.PathTraversalAttack)
+    assert std.bytes.eq(p4.as_bytes(), b"\\some\\path\\")
+
+    // Accept non-escaping relative path
+    let p5: WindowsPathBuf = WindowsPathBuf.from_bytes(b"some\\path")
+    p5.push_checked(b"abc\\..\\def\\.")?
+    assert std.bytes.eq(p5.as_bytes(), b"some\\path\\abc\\..\\def\\.")
+
+    let p6: WindowsPathBuf = WindowsPathBuf.from_bytes(b"\\some\\path\\")
+    p6.push_checked(b"abc\\..\\def\\.")?
+    assert std.bytes.eq(p6.as_bytes(), b"\\some\\path\\abc\\..\\def\\.")
+}
+
+test "windows_normalize_and_parent_and_encoding" {
+    assert std.bytes.eq(WindowsPath.new(b"C:..\\foo\\..").normalize().as_bytes(), b"C:")
+    assert std.bytes.eq(WindowsPath.new(b"C:\\foo\\bar\\..\\baz\\.\\qux").normalize().as_bytes(), b"C:\\foo\\baz\\qux")
+    assert std.bytes.eq(WindowsPath.new(b"C:/a//b/../c/./d").normalize().as_bytes(), b"C:\\a\\c\\d")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\server\\share\\a\\..\\b").normalize().as_bytes(), b"\\\\server\\share\\b")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\pictures\\a\\.\\..\\.").normalize().as_bytes(), b"\\\\?\\pictures\\")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:\\a\\b\\..\\c").normalize().as_bytes(), b"\\\\?\\C:\\a\\c")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:foo").normalize().as_bytes(), b"\\\\?\\C:\\foo")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:").normalize().as_bytes(), b"\\\\?\\C:")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\.\\COM1\\a\\..\\b").normalize().as_bytes(), b"\\\\.\\COM1\\b")
+    // Rare embedded drive prefix inside normal segment matches `Path::normalize()` push replay
+    assert std.bytes.eq(WindowsPath.new(b"a\\C:\\b").normalize().as_bytes(), b"C:b")
+
+    // Parent rules (non-disk prefix is root -> None; Disk prefix -> Some(""))
+    assert std.bytes.eq((WindowsPath.new(b"C:\\foo").parent() ?? WindowsPath.new(b"")).as_bytes(), b"C:\\")
+    assert WindowsPath.new(b"C:\\").parent().is_none()
+    assert std.bytes.eq((WindowsPath.new(b"C:").parent() ?? WindowsPath.new(b"X")).as_bytes(), b"")
+    assert WindowsPath.new(b"\\\\?\\pictures").parent().is_none()
+    assert WindowsPath.new(b"\\\\server\\share").parent().is_none()
+    assert WindowsPath.new(b"\\\\.\\COM1").parent().is_none()
+
+    // Windows -> Unix encoding conversion
+    assert std.bytes.eq(WindowsPath.new(b"C:\\tmp\\foo.txt").with_unix_encoding().as_bytes(), b"/tmp/foo.txt")
+    assert std.bytes.eq(WindowsPath.new(b"C:tmp\\foo.txt").to_unix().as_bytes(), b"C:/tmp/foo.txt")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\server\\share\\foo.txt").with_unix_encoding().as_bytes(), b"/foo.txt")
+    assert std.bytes.eq(WindowsPath.new(b"\\\\?\\C:\\tmp\\foo.txt").with_unix_encoding().as_bytes(), b"/tmp/foo.txt")
+    assert std.bytes.eq(WindowsPath.new(b"C:\\tmp\\foo.txt").with_unix_encoding_checked()?.as_bytes(), b"/tmp/foo.txt")
+
+    // Component-based equality (`c:\a/b` == `C:\a\b`) & hash consistency
+    let w1: WindowsPath = WindowsPath.new(b"c:\\a//b/./c\\")
+    let w2: WindowsPath = WindowsPath.new(b"C:\\a\\b\\c")
+    assert w1 == w2
+    assert std.Hash.hash(w1) == std.Hash.hash(w2)
+}
+
+test "windows_is_valid_vs_is_valid_strict_and_absolutize_failures" {
+    assert WindowsPath.new(b"C:\\Users\\alice\\report_2026_final_version_long_name_for_simd.pdf").is_valid()
+    assert !WindowsPath.new(b"C:\\Users\\bad|name\\file.txt").is_valid()
+    assert !WindowsPath.new(b"C:\\Users\\bad?name").is_valid()
+    assert !WindowsPath.new(b"C:\\Users\\bad<name>").is_valid()
+    assert !WindowsPath.new(b"C:\\Users\\a:b").is_valid()
+
+    // Reserved DOS device names: `is_valid()` matches `typed-path 0.13.0` (`true`),
+    // while `is_valid_strict()` rejects them (`false`)!
+    assert WindowsPath.new(b"C:\\tmp\\CON").is_valid()
+    assert !WindowsPath.new(b"C:\\tmp\\CON").is_valid_strict()
+    assert !WindowsPath.new(b"C:\\tmp\\nul.txt").is_valid_strict()
+    assert !WindowsPath.new(b"C:\\tmp\\COM1").is_valid_strict()
+    assert !WindowsPath.new(b"C:\\tmp\\lpt9.log").is_valid_strict()
+    assert WindowsPath.new(b"C:\\tmp\\console.txt").is_valid_strict()
+    assert WindowsPath.new(b"C:\\tmp\\COM10").is_valid_strict()
+
+    // All 4 upstream `src/windows.rs` `absolutize` ambiguity tests!
+    let cwd: WindowsPath = WindowsPath.new(b"C:\\Users\\work")
+    assert (try WindowsPath.new(b"C:something").absolutize(cwd)) is .Err(.AmbiguousPath)
+    assert (try WindowsPath.new(b"\\\\?\\C:something").absolutize(cwd)) is .Err(.AmbiguousPath)
+    assert (try WindowsPath.new(b"\\\\server").absolutize(cwd)) is .Err(.AmbiguousPath)
+    assert (try WindowsPath.new(b"\\\\?\\UNC\\server").absolutize(cwd)) is .Err(.AmbiguousPath)
+
+    // Valid absolutize cases
+    assert std.bytes.eq(WindowsPath.new(b"a\\b\\..\\c").absolutize(cwd)?.as_bytes(), b"C:\\Users\\work\\a\\c")
+    assert std.bytes.eq(WindowsPath.new(b"\\etc\\cfg").absolutize(cwd)?.as_bytes(), b"C:\\etc\\cfg")
+    assert std.bytes.eq(WindowsPath.new(b"D:\\x\\..\\y").absolutize(cwd)?.as_bytes(), b"D:\\y")
+}
+
+test "windows_component_parse_metadata_strip_prefix_and_pop" {
+    assert WindowsComponent.parse(b"c:")?.prefix_kind() == .Some(.Disk(0x43u8))
+    assert WindowsComponent.parse(b"\\")? == .RootDir
+    assert WindowsComponent.parse(b"/")? == .RootDir
+    assert WindowsComponent.parse(b".")? == .CurDir
+    assert WindowsComponent.parse(b"..")? == .ParentDir
+    assert WindowsComponent.parse(b"file.txt")? == .Normal(b"file.txt")
+    assert WindowsComponent.parse(b"dir\\")? == .Normal(b"dir")
+    assert (try WindowsComponent.parse(b"\\file")) is .Err(.MoreThanOneComponent)
+    assert (try WindowsComponent.parse(b"")) is .Err(.Empty)
+
+    let p: WindowsPath = WindowsPath.new(b"C:\\Users\\alice\\archive.tar.gz")
+    assert std.bytes.eq(p.file_name() ?? b"", b"archive.tar.gz")
+    assert std.bytes.eq(p.file_stem() ?? b"", b"archive.tar")
+    assert std.bytes.eq(p.extension() ?? b"", b"gz")
+    assert std.bytes.eq(p.with_extension(b"xz").as_bytes(), b"C:\\Users\\alice\\archive.tar.xz")
+    assert std.bytes.eq(p.with_file_name(b"readme.md").as_bytes(), b"C:\\Users\\alice\\readme.md")
+    assert std.bytes.eq(p.strip_prefix(WindowsPath.new(b"C:\\Users"))?.as_bytes(), b"alice\\archive.tar.gz")
+    assert p.starts_with(WindowsPath.new(b"C:\\Users\\"))
+    assert p.ends_with(WindowsPath.new(b"alice\\archive.tar.gz"))
+    assert !p.ends_with(WindowsPath.new(b"\\archive.tar.gz"))
+    // Case-sensitive raw prefix bytes in strip_prefix (matching `typed-path 0.13.0` `iter_after`)
+    assert (try p.strip_prefix(WindowsPath.new(b"c:\\Users"))) is .Err(_)
+
+    // WindowsPathBuf.pop & set_extension trailing separator stripping
+    let buf: WindowsPathBuf = WindowsPathBuf.from_bytes(b"C:\\feel\\the.force\\")
+    assert buf.set_extension(b"dark_side")
+    assert std.bytes.eq(buf.as_bytes(), b"C:\\feel\\the.dark_side")
+    assert buf.pop()
+    assert std.bytes.eq(buf.as_bytes(), b"C:\\feel")
+    assert buf.pop()
+    assert std.bytes.eq(buf.as_bytes(), b"C:\\")
+    assert !buf.pop()
+    assert std.bytes.eq(buf.as_bytes(), b"C:\\")
+}
+
+test "windows_move_front_and_move_back_helpers_all_modes" {
+    // Non-normalized (verbatim) primary separator: keeps `.` and `/`
+    assert win_move_front(b".\\a", 0u64, 3u64, false) == 0u64
+    assert win_move_front(b"\\.", 0u64, 2u64, false) == 1u64
+    assert win_move_front(b"/", 0u64, 1u64, false) == 0u64
+    assert win_move_back(b".\\", 0u64, 2u64, false) == 1u64
+    assert win_move_back(b"a\\.", 0u64, 3u64, false) == 3u64
+    assert win_move_back(b"./", 0u64, 2u64, false) == 2u64
+
+    // Normalized primary & alternate separators
+    assert win_move_front(b".\\.\\a", 0u64, 5u64, true) == 4u64
+    assert win_move_front(b"././..", 0u64, 6u64, true) == 4u64
+    assert win_move_back(b"a\\.\\.", 0u64, 5u64, true) == 1u64
+    assert win_move_back(b".././.", 0u64, 6u64, true) == 2u64
+    assert win_move_back(b"./..", 0u64, 4u64, true) == 4u64
+}
+
+test "deep_paths_over_128_components_and_simd_boundaries" {
+    // Deep Unix path (>128 segments) spilling inline stack to Vec cleanly
+    let ub: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 150u64 {
+        ub.push_str("/seg")
+        ub.push_u64(i)
+        i += 1u64
+    }
+    ub.push_str("/../leaf.txt")
+    let up: UnixPathBuf = UnixPath.new(ub.view_of()).normalize()
+    assert up.as_path().is_absolute()
+    assert std.bytes.eq(up.as_path().file_name() ?? b"", b"leaf.txt")
+    assert std.bytes.eq(up.as_path().normalize().as_bytes(), up.as_bytes())
+
+    // Deep Windows path (>128 segments) spilling inline stack in both normalize & Disk push
+    let wb: std.bytes.Bytes = std.bytes.Bytes.new()
+    wb.push_str("C:")
+    let j: u64 = 0u64
+    while j < 150u64 {
+        wb.push_str("\\d")
+        wb.push_u64(j)
+        j += 1u64
+    }
+    let wp: WindowsPathBuf = WindowsPath.new(wb.view_of()).join(WindowsPath.new(b"..\\final.bin"))
+    assert wp.as_path().is_absolute()
+    assert std.bytes.eq(wp.as_path().file_name() ?? b"", b"final.bin")
+    let wn: WindowsPathBuf = wp.as_path().normalize()
+    assert std.bytes.eq(wn.as_bytes(), wp.as_bytes())
+
+    // SIMD boundary lengths (15, 16, 17, 31, 32, 33, 63, 64, 65) for find/rfind/disallowed
+    let lengths: [u64; 9] = [15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64]
+    let k: u64 = 0u64
+    while k < 9u64 {
+        let len: u64 = lengths[k]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 8u64)
+        let m: u64 = 0u64
+        while m < len {
+            buf.push_byte(0x61u8) // 'a'
+            m += 1u64
+        }
+        assert !has_nul_simd(buf.view_of())
+        assert !has_windows_disallowed_simd(buf.view_of())
+        assert find_byte_simd(buf.view_of(), 0u64, 0x2Fu8) == len
+        assert rfind_byte_simd(buf.view_of(), 0u64, len, 0x2Fu8).is_none()
+
+        // Place target at exact last byte
+        buf.set(len - 1u64, 0x2Fu8)
+        assert find_byte_simd(buf.view_of(), 0u64, 0x2Fu8) == len - 1u64
+        assert rfind_byte_simd(buf.view_of(), 0u64, len, 0x2Fu8) == .Some(len - 1u64)
+        assert has_windows_disallowed_simd(buf.view_of())
+        k += 1u64
+    }
+}

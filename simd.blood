@@ -1,0 +1,401 @@
+/// Compile-time lookup tables, `std.simd.u8x32`/`u8x16` SIMD byte scanners,
+/// Windows filename validity & reserved-name checks, and zero-allocation
+/// dot-splitting helpers for `typed_path`.
+namespace typed_path
+
+// ---------------------------------------------------------------------------
+// Compile-Time Lookup Tables
+// ---------------------------------------------------------------------------
+
+/// `1u8` for bytes disallowed inside Windows normal filename components:
+/// `\ / : ? * " > < | \0`.
+priv fn build_win_disallowed_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    t[0x00u64] = 1u8 // '\0'
+    t[0x22u64] = 1u8 // '"'
+    t[0x2Au64] = 1u8 // '*'
+    t[0x2Fu64] = 1u8 // '/'
+    t[0x3Au64] = 1u8 // ':'
+    t[0x3Cu64] = 1u8 // '<'
+    t[0x3Eu64] = 1u8 // '>'
+    t[0x3Fu64] = 1u8 // '?'
+    t[0x5Cu64] = 1u8 // '\\'
+    t[0x7Cu64] = 1u8 // '|'
+    t
+}
+
+/// `1u8` for bytes where Rust `(b as char).is_alphabetic()` is `true`
+/// (ASCII `A-Z`, `a-z`, plus Latin-1 alphabetic scalars `0xAA`, `0xB5`, `0xBA`,
+/// `0xC0..=0xD6`, `0xD8..=0xF6`, `0xF8..=0xFF`), ensuring 100% drive-letter
+/// parsing parity with `typed-path 0.13.0` even on arbitrary non-ASCII bytes.
+priv fn build_drive_letter_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0x41..0x5B { t[i] = 1u8 } // A-Z
+    for i in 0x61..0x7B { t[i] = 1u8 } // a-z
+    t[0xAAu64] = 1u8
+    t[0xB5u64] = 1u8
+    t[0xBAu64] = 1u8
+    for i in 0xC0..0xD7 { t[i] = 1u8 }
+    for i in 0xD8..0xF7 { t[i] = 1u8 }
+    for i in 0xF8..0x100 { t[i] = 1u8 }
+    t
+}
+
+/// Lookup table for bytes disallowed in Windows normal components.
+pub const WIN_DISALLOWED_LUT: [u8; 256] = build_win_disallowed_lut()
+
+/// Lookup table matching Rust `(b as char).is_alphabetic()` for drive-letter bytes.
+priv const DRIVE_LETTER_LUT: [u8; 256] = build_drive_letter_lut()
+
+/// Returns `true` if `b` is a valid Windows drive-letter byte under `typed-path 0.13.0`.
+@inline(always)
+pub fn is_drive_letter_byte(b: u8) -> bool {
+    DRIVE_LETTER_LUT[b.to_u64()] != 0u8
+}
+
+/// Convert ASCII `'a'..='z'` to uppercase `'A'..='Z'`; all other bytes unchanged.
+@inline(always)
+pub fn to_ascii_upper_byte(b: u8) -> u8 {
+    if b >= 0x61u8 && b <= 0x7Au8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+/// Copy `count` bytes from `src[src_off..]` to `dst[dst_off..]`.
+@inline(always)
+pub fn copy_bytes_slice(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIMD (`u8x32` / `u8x16`) Forward & Reverse Byte Scanners
+// ---------------------------------------------------------------------------
+
+/// Find the first occurrence of `needle` in `data[from..]`, or `data.len()`.
+@inline
+@overflow(wrap)
+pub fn find_byte_simd(data: [u8], from: u64, needle: u8) -> u64 {
+    let n: u64 = data.len()
+    if from >= n {
+        return n
+    }
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(needle)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = (v == vn).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let vn16: simd<u8, 16> = std.simd.u8x16.splat(needle)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = (v16 == vn16).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        if data[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Find the last occurrence of `needle` in `data[start..end0]`, or `.None`.
+@inline
+@overflow(wrap)
+pub fn rfind_byte_simd(data: [u8], start: u64, end0: u64, needle: u8) -> Option<u64> {
+    let end: u64 = if end0 > data.len() { data.len() } else { end0 }
+    if start >= end {
+        return .None
+    }
+    let pos: u64 = end
+    if pos - start >= 32u64 {
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(needle)
+        while pos - start >= 32u64 {
+            let base: u64 = pos - 32u64
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, base)
+            let m: u32 = (v == vn).bitmask()
+            if m != 0u32 {
+                let hi: u64 = (31u32 - m.leading_zeros()).to_u64()
+                return .Some(base + hi)
+            }
+            pos = base
+        }
+    }
+    if pos - start >= 16u64 {
+        let base16: u64 = pos - 16u64
+        let vn16: simd<u8, 16> = std.simd.u8x16.splat(needle)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, base16)
+        let m16: u32 = (v16 == vn16).bitmask()
+        if m16 != 0u32 {
+            let hi16: u64 = (31u32 - m16.leading_zeros()).to_u64()
+            return .Some(base16 + hi16)
+        }
+        pos = base16
+    }
+    while pos > start {
+        pos -= 1u64
+        if data[pos] == needle {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// Find the first occurrence of byte `a` or `b` in `data[from..]`, or `data.len()`.
+@inline
+@overflow(wrap)
+pub fn find_any2_simd(data: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n: u64 = data.len()
+    if from >= n {
+        return n
+    }
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = ((v == va) | (v == vb)).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let va16: simd<u8, 16> = std.simd.u8x16.splat(a)
+        let vb16: simd<u8, 16> = std.simd.u8x16.splat(b)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = ((v16 == va16) | (v16 == vb16)).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        let ch: u8 = data[i]
+        if ch == a || ch == b {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Find the last occurrence of byte `a` or `b` in `data[start..end0]`, or `.None`.
+@inline
+@overflow(wrap)
+pub fn rfind_any2_simd(data: [u8], start: u64, end0: u64, a: u8, b: u8) -> Option<u64> {
+    let end: u64 = if end0 > data.len() { data.len() } else { end0 }
+    if start >= end {
+        return .None
+    }
+    let pos: u64 = end
+    if pos - start >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        while pos - start >= 32u64 {
+            let base: u64 = pos - 32u64
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, base)
+            let m: u32 = ((v == va) | (v == vb)).bitmask()
+            if m != 0u32 {
+                let hi: u64 = (31u32 - m.leading_zeros()).to_u64()
+                return .Some(base + hi)
+            }
+            pos = base
+        }
+    }
+    if pos - start >= 16u64 {
+        let base16: u64 = pos - 16u64
+        let va16: simd<u8, 16> = std.simd.u8x16.splat(a)
+        let vb16: simd<u8, 16> = std.simd.u8x16.splat(b)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, base16)
+        let m16: u32 = ((v16 == va16) | (v16 == vb16)).bitmask()
+        if m16 != 0u32 {
+            let hi16: u64 = (31u32 - m16.leading_zeros()).to_u64()
+            return .Some(base16 + hi16)
+        }
+        pos = base16
+    }
+    while pos > start {
+        pos -= 1u64
+        let ch: u8 = data[pos]
+        if ch == a || ch == b {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// SIMD Path Validity Scanners (Zero Allocation)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `data` contains a NUL (`0x00`) byte.
+@inline
+pub fn has_nul_simd(data: [u8]) -> bool {
+    find_byte_simd(data, 0u64, 0x00u8) < data.len()
+}
+
+/// Returns `true` if `data` contains any Unix disallowed filename byte (`'/'` or `'\0'`).
+@inline
+pub fn has_unix_disallowed_simd(data: [u8]) -> bool {
+    find_any2_simd(data, 0u64, UNIX_SEPARATOR, 0x00u8) < data.len()
+}
+
+/// Returns `true` if `data` contains any Windows disallowed filename byte
+/// (`\ / : ? * " > < | \0`), accelerated with `u8x32`/`u8x16` SIMD.
+@inline
+@overflow(wrap)
+pub fn has_windows_disallowed_simd(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let v_nul: simd<u8, 32> = std.simd.u8x32.splat(0x00u8)
+        let v_dq: simd<u8, 32> = std.simd.u8x32.splat(0x22u8)
+        let v_st: simd<u8, 32> = std.simd.u8x32.splat(0x2Au8)
+        let v_sl: simd<u8, 32> = std.simd.u8x32.splat(0x2Fu8)
+        let v_co: simd<u8, 32> = std.simd.u8x32.splat(0x3Au8)
+        let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+        let v_gt: simd<u8, 32> = std.simd.u8x32.splat(0x3Eu8)
+        let v_qm: simd<u8, 32> = std.simd.u8x32.splat(0x3Fu8)
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat(0x5Cu8)
+        let v_pi: simd<u8, 32> = std.simd.u8x32.splat(0x7Cu8)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m1: simd<bool, 32> = (v == v_nul) | (v == v_dq) | (v == v_st) | (v == v_sl) | (v == v_co)
+            let m2: simd<bool, 32> = (v == v_lt) | (v == v_gt) | (v == v_qm) | (v == v_bs) | (v == v_pi)
+            if (m1 | m2).bitmask() != 0u32 {
+                return true
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let v_nul: simd<u8, 16> = std.simd.u8x16.splat(0x00u8)
+        let v_dq: simd<u8, 16> = std.simd.u8x16.splat(0x22u8)
+        let v_st: simd<u8, 16> = std.simd.u8x16.splat(0x2Au8)
+        let v_sl: simd<u8, 16> = std.simd.u8x16.splat(0x2Fu8)
+        let v_co: simd<u8, 16> = std.simd.u8x16.splat(0x3Au8)
+        let v_lt: simd<u8, 16> = std.simd.u8x16.splat(0x3Cu8)
+        let v_gt: simd<u8, 16> = std.simd.u8x16.splat(0x3Eu8)
+        let v_qm: simd<u8, 16> = std.simd.u8x16.splat(0x3Fu8)
+        let v_bs: simd<u8, 16> = std.simd.u8x16.splat(0x5Cu8)
+        let v_pi: simd<u8, 16> = std.simd.u8x16.splat(0x7Cu8)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m1: simd<bool, 16> = (v16 == v_nul) | (v16 == v_dq) | (v16 == v_st) | (v16 == v_sl) | (v16 == v_co)
+        let m2: simd<bool, 16> = (v16 == v_lt) | (v16 == v_gt) | (v16 == v_qm) | (v16 == v_bs) | (v16 == v_pi)
+        if (m1 | m2).bitmask() != 0u32 {
+            return true
+        }
+        i += 16u64
+    }
+    while i < n {
+        if WIN_DISALLOWED_LUT[data[i].to_u64()] != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if `name` (optionally with an extension such as `CON.txt` or
+/// `lpt1.log`) matches one of the 24 case-insensitive Windows reserved DOS
+/// device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`COM9`, `LPT0`..`LPT9`).
+/// Zero heap allocations.
+@inline
+pub fn is_reserved_windows_device_name(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    // Strip optional extension starting at first '.' (Windows reserves `CON.txt` too).
+    let base_len: u64 = n
+    let k: u64 = 0u64
+    while k < n {
+        if name[k] == 0x2Eu8 {
+            base_len = k
+            break
+        }
+        k += 1u64
+    }
+    // Trim trailing spaces before checking (Windows ignores trailing spaces in DOS device names).
+    while base_len > 0u64 && name[base_len - 1u64] == 0x20u8 {
+        base_len -= 1u64
+    }
+    if base_len == 3u64 {
+        let a: u8 = to_ascii_upper_byte(name[0u64])
+        let b: u8 = to_ascii_upper_byte(name[1u64])
+        let c: u8 = to_ascii_upper_byte(name[2u64])
+        return (a == 0x43u8 && b == 0x4Fu8 && c == 0x4Eu8) // CON
+            || (a == 0x50u8 && b == 0x52u8 && c == 0x4Eu8) // PRN
+            || (a == 0x41u8 && b == 0x55u8 && c == 0x58u8) // AUX
+            || (a == 0x4Eu8 && b == 0x55u8 && c == 0x4Cu8) // NUL
+    }
+    if base_len == 4u64 {
+        let a: u8 = to_ascii_upper_byte(name[0u64])
+        let b: u8 = to_ascii_upper_byte(name[1u64])
+        let c: u8 = to_ascii_upper_byte(name[2u64])
+        let d: u8 = name[3u64]
+        if d >= 0x30u8 && d <= 0x39u8 {
+            return (a == 0x43u8 && b == 0x4Fu8 && c == 0x4Du8) // COM0..COM9
+                || (a == 0x4Cu8 && b == 0x50u8 && c == 0x54u8) // LPT0..LPT9
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Dot-Split Helper (`file_stem` / `extension`)
+// ---------------------------------------------------------------------------
+
+/// Byte offsets of stem and extension within a `file_name` slice.
+/// - `stem_end`: `file[0..stem_end]` is always the `file_stem`.
+/// - `has_ext`: when `true`, `file[ext_start..file.len()]` is the `extension`.
+@derive(Copy, Eq, Show)
+pub struct DotSplit {
+    pub stem_end: u64,
+    pub ext_start: u64,
+    pub has_ext: bool,
+}
+
+/// Exact `typed-path 0.13.0` (`rsplit_file_at_dot`) stem/extension split:
+/// - `".."` -> stem `".."`, no ext
+/// - `".bashrc"` (single leading dot) -> stem `".bashrc"`, no ext
+/// - `".foo.bar"` -> stem `".foo"`, ext `"bar"`
+/// - `"foo.tar.gz"` -> stem `"foo.tar"`, ext `"gz"`
+/// - `"foo."` -> stem `"foo"`, ext `""` (`has_ext = true`)
+/// - `"foo"` -> stem `"foo"`, no ext
+@inline
+pub fn rsplit_file_at_dot(file: [u8]) -> DotSplit {
+    let n: u64 = file.len()
+    if n == 2u64 && file[0u64] == 0x2Eu8 && file[1u64] == 0x2Eu8 {
+        return DotSplit { stem_end: n, ext_start: n, has_ext: false }
+    }
+    match rfind_byte_simd(file, 0u64, n, 0x2Eu8) {
+        .Some(dot) => {
+            if dot == 0u64 {
+                DotSplit { stem_end: n, ext_start: n, has_ext: false }
+            } else {
+                DotSplit { stem_end: dot, ext_start: dot + 1u64, has_ext: true }
+            }
+        },
+        .None => DotSplit { stem_end: n, ext_start: n, has_ext: false },
+    }
+}

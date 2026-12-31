@@ -1,0 +1,6 @@
+Package {
+    name: "typed_path"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

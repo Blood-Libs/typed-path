@@ -1,0 +1,351 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across every hot path
+/// (`UnixComponents`, `WindowsPrefix` + `WindowsComponents`, `parent`/`file_name`/
+/// `file_stem`/`extension`, `starts_with`/`ends_with`/`strip_prefix`, `is_valid`,
+/// and `normalize_into`/`join_into` with reusable buffers) plus `std.Tape`
+/// property & zero-trap fuzz tests.
+namespace typed_path
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_unix_hot_paths(p: UnixPath, base: UnixPath, suffix: UnixPath) -> u64 fails { StripPrefixError } {
+    let f_cnt: u64 = 0u64
+    let f_bytes: u64 = 0u64
+    let fi: UnixComponents = p.components()
+    while fi.next() is .Some(c) {
+        f_cnt += 1u64
+        f_bytes += c.len()
+    }
+    let b_cnt: u64 = 0u64
+    let bi: UnixComponents = p.components()
+    while bi.next_back() is .Some(c) {
+        b_cnt += 1u64
+        let _ = c.is_valid()
+    }
+    assert f_cnt == b_cnt && f_cnt > 4u64
+
+    let par: UnixPath = p.parent() ?? UnixPath.new(b"")
+    let fn_len: u64 = (p.file_name() ?? b"").len()
+    let fs_len: u64 = (p.file_stem() ?? b"").len()
+    let ext_len: u64 = (p.extension() ?? b"").len()
+    assert par.len() > 0u64 && fn_len > fs_len && ext_len > 0u64
+
+    assert p.starts_with(base)
+    assert p.ends_with(suffix)
+    let stripped: UnixPath = p.strip_prefix(base)?
+    assert stripped.len() > 0u64
+    assert p.is_valid()
+
+    let anc_cnt: u64 = 0u64
+    let anc: UnixAncestors = p.ancestors()
+    while anc.next() is .Some(_) {
+        anc_cnt += 1u64
+    }
+    assert anc_cnt > 3u64
+    f_bytes + fn_len + fs_len + ext_len + stripped.len() + anc_cnt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_windows_hot_paths(
+    p_disk: WindowsPath,
+    p_unc: WindowsPath,
+    p_verb: WindowsPath,
+    p_dev: WindowsPath,
+    base_disk: WindowsPath,
+) -> u64 fails { StripPrefixError } {
+    assert p_disk.components().has_disk_prefix()
+    assert p_unc.components().has_unc_prefix()
+    assert p_verb.components().has_verbatim_disk_prefix()
+    assert p_dev.components().has_device_ns_prefix()
+
+    let cnt: u64 = 0u64
+    let it: WindowsComponents = p_disk.components()
+    while it.next() is .Some(c) {
+        cnt += c.len()
+    }
+    let itb: WindowsComponents = p_verb.components()
+    while itb.next_back() is .Some(c) {
+        cnt += c.len()
+    }
+    assert p_disk.is_absolute() && p_unc.is_absolute() && p_verb.is_absolute() && !p_dev.is_absolute()
+    assert p_disk.is_valid() && p_disk.is_valid_strict()
+    assert p_disk.starts_with(base_disk)
+    assert p_disk.ends_with(WindowsPath.new(b"archive.tar.gz"))
+    let stripped: WindowsPath = p_disk.strip_prefix(base_disk)?
+    let stem: [u8] = p_disk.file_stem() ?? b""
+    let ext: [u8] = p_disk.extension() ?? b""
+    let par: WindowsPath = p_disk.parent() ?? WindowsPath.new(b"")
+    assert stripped.len() > 0u64 && stem.len() > 0u64 && ext.len() == 2u64 && par.len() > 0u64
+    cnt + stripped.len() + stem.len() + ext.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_normalize_and_join_into(
+    mut scratch: std.bytes.Bytes,
+    u_path: UnixPath,
+    u_rel: UnixPath,
+    w_path: WindowsPath,
+    w_rel: WindowsPath,
+) -> u64 fails { CheckedPathError, PathError } {
+    let fixed: [u8; 256] = [0u8; 256]
+
+    // Unix normalize_into + normalize_into_slice + join_into + join_checked_into + with_windows_encoding_into
+    u_path.normalize_into(mut scratch)
+    let u_norm_len: u64 = scratch.len()
+    let u_sl_len: u64 = u_path.normalize_into_slice(mut fixed)?
+    assert u_norm_len == u_sl_len
+    assert std.bytes.eq(scratch.view_of(), fixed[0u64..u_sl_len])
+
+    u_path.join_into(u_rel, mut scratch)
+    let u_join_len: u64 = scratch.len()
+    u_path.join_checked_into(u_rel, mut scratch)?
+    assert scratch.len() == u_join_len
+
+    u_path.with_windows_encoding_into(mut scratch)
+    let u2w_len: u64 = scratch.len()
+
+    // Windows normalize_into + normalize_into_slice + join_into + join_checked_into + with_unix_encoding_into
+    w_path.normalize_into(mut scratch)
+    let w_norm_len: u64 = scratch.len()
+    let w_sl_len: u64 = w_path.normalize_into_slice(mut fixed)?
+    assert w_norm_len == w_sl_len
+    assert std.bytes.eq(scratch.view_of(), fixed[0u64..w_sl_len])
+
+    w_path.join_into(w_rel, mut scratch)
+    let w_join_len: u64 = scratch.len()
+    w_path.join_checked_into(w_rel, mut scratch)?
+    assert scratch.len() == w_join_len
+
+    w_path.with_unix_encoding_into(mut scratch)
+    let w2u_len: u64 = scratch.len()
+
+    u_norm_len + u_join_len + u2w_len + w_norm_len + w_join_len + w2u_len
+}
+
+test "budget_zero_alloc_unix_hot_paths" {
+    let p: UnixPath = UnixPath.new(b"/workspace/services/telemetry/v2/../../core/./metrics_collector_long_filename.tar.gz")
+    let base: UnixPath = UnixPath.new(b"/workspace/services")
+    let suf: UnixPath = UnixPath.new(b"core/metrics_collector_long_filename.tar.gz")
+    assert proof_zero_alloc_unix_hot_paths(p, base, suf)? > 80u64
+}
+
+test "budget_zero_alloc_windows_hot_paths" {
+    let p_disk: WindowsPath = WindowsPath.new(b"C:\\Users\\engineer\\projects\\typed_path\\dist\\release\\archive.tar.gz")
+    let p_unc: WindowsPath = WindowsPath.new(b"\\\\fileserver01\\releases\\builds\\v1\\pkg.zip")
+    let p_verb: WindowsPath = WindowsPath.new(b"\\\\?\\C:\\long\\verbatim\\.\\path\\item.bin")
+    let p_dev: WindowsPath = WindowsPath.new(b"\\\\.\\COM42")
+    let base: WindowsPath = WindowsPath.new(b"C:\\Users\\engineer")
+    assert proof_zero_alloc_windows_hot_paths(p_disk, p_unc, p_verb, p_dev, base)? > 60u64
+}
+
+test "budget_zero_alloc_normalize_and_join_into" {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let u_path: UnixPath = UnixPath.new(b"/var/lib/containers//storage/./overlay/../blobs/sha256.json")
+    let u_rel: UnixPath = UnixPath.new(b"sub/./nested/../leaf.txt")
+    let w_path: WindowsPath = WindowsPath.new(b"C:\\Program Files\\App\\..\\Common\\./data\\config.toml")
+    let w_rel: WindowsPath = WindowsPath.new(b"nested\\..\\leaf.ini")
+    let r1: u64 = proof_zero_alloc_normalize_and_join_into(mut scratch, u_path, u_rel, w_path, w_rel)?
+    let r2: u64 = proof_zero_alloc_normalize_and_join_into(mut scratch, u_path, u_rel, w_path, w_rel)?
+    assert r1 == r2 && r1 > 100u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_unix_path(mut t: std.Tape) -> Vec<u8> {
+    let tokens: [str; 12] = ["/", "//", ".", "..", "a", "foo", "bar.txt", ".hidden", "x.tar.gz", "dir", "/", "sub"]
+    let n: u64 = t.pick(12u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 && t.pick(3u64) != 0u64 {
+            b.push_byte(0x2Fu8)
+        }
+        b.push_str(tokens[t.pick(12u64)])
+        i += 1u64
+    }
+    b.into_vec()
+}
+
+priv fn tape_windows_path(mut t: std.Tape) -> Vec<u8> {
+    let prefixes: [str; 9] = [
+        "", "\\", "/", "C:", "c:\\", "\\\\srv\\shr\\", "\\\\?\\C:\\", "\\\\?\\UNC\\srv\\shr\\", "\\\\.\\COM1\\",
+    ]
+    let tokens: [str; 10] = [".", "..", "a", "foo", "bar.rs", ".env", "sub", "dir", "x", "file.tar.gz"]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str(prefixes[t.pick(9u64)])
+    let n: u64 = t.pick(10u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            let sep_pick: u64 = t.pick(4u64)
+            if sep_pick == 0u64 {
+                b.push_byte(0x5Cu8)
+                b.push_byte(0x5Cu8)
+            } else if sep_pick == 1u64 {
+                b.push_byte(0x2Fu8)
+            } else {
+                b.push_byte(0x5Cu8)
+            }
+        }
+        b.push_str(tokens[t.pick(10u64)])
+        i += 1u64
+    }
+    b.into_vec()
+}
+
+priv fn tape_hostile_path_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let pool: [u8; 24] = [
+        0x2Fu8, 0x5Cu8, 0x2Eu8, 0x3Au8, // / \ . :
+        0x3Fu8, 0x2Au8, 0x7Cu8, 0x00u8, // ? * | NUL
+        0x43u8, 0x63u8, 0x55u8, 0x4Eu8, // C c U N
+        0x61u8, 0x62u8, 0x31u8, 0x20u8, // a b 1 ' '
+        0x3Cu8, 0x3Eu8, 0x22u8, 0x7Fu8, // < > " DEL
+        0xC3u8, 0xA9u8, 0xFEu8, 0xFFu8, // UTF-8 & invalid bytes
+    ]
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = if t.pick(6u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            pool[t.pick(24u64)]
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_vec()
+}
+
+test "property_normalize_idempotent_unix_and_windows" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Unix idempotence: normalize(normalize(p)) == normalize(p)
+    let uv: Vec<u8> = tape_unix_path(mut t)
+    let u1: UnixPathBuf = UnixPath.new(uv.view_of()).normalize()
+    let u2: UnixPathBuf = u1.as_path().normalize()
+    assert std.bytes.eq(u1.as_bytes(), u2.as_bytes())
+
+    // Windows idempotence: normalize(normalize(p)) == normalize(p)
+    let wv: Vec<u8> = tape_windows_path(mut t)
+    let w1: WindowsPathBuf = WindowsPath.new(wv.view_of()).normalize()
+    let w2: WindowsPathBuf = w1.as_path().normalize()
+    assert std.bytes.eq(w1.as_bytes(), w2.as_bytes())
+}
+
+test "property_components_forward_reverse_symmetry" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Unix symmetry
+    let uv: Vec<u8> = tape_unix_path(mut t)
+    let us: [u8] = uv.view_of()
+    let uf: Vec<UnixCompSpan> = []
+    let ufi: UnixComponents = UnixComponents.new(us)
+    while ufi.next_span() is .Some(sp) { uf.push(sp) }
+    let ub: Vec<UnixCompSpan> = []
+    let ubi: UnixComponents = UnixComponents.new(us)
+    while ubi.next_back_span() is .Some(sp) { ub.push(sp) }
+    assert uf.len() == ub.len()
+    let ui: u64 = 0u64
+    while ui < uf.len() {
+        assert unix_component_from_span(us, uf[ui]) == unix_component_from_span(us, ub[ub.len() - 1u64 - ui])
+        ui += 1u64
+    }
+
+    // Windows symmetry (including verbatim `\\?\` paths!)
+    let wv: Vec<u8> = tape_windows_path(mut t)
+    let ws: [u8] = wv.view_of()
+    let wf: Vec<WinCompSpan> = []
+    let wfi: WindowsComponents = WindowsComponents.new(ws)
+    while wfi.next_span() is .Some(sp) { wf.push(sp) }
+    let wb: Vec<WinCompSpan> = []
+    let wbi: WindowsComponents = WindowsComponents.new(ws)
+    while wbi.next_back_span() is .Some(sp) { wb.push(sp) }
+    assert wf.len() == wb.len()
+    let wi: u64 = 0u64
+    while wi < wf.len() {
+        assert windows_component_from_span(ws, wf[wi]) == windows_component_from_span(ws, wb[wb.len() - 1u64 - wi])
+        wi += 1u64
+    }
+}
+
+test "property_join_checked_never_escapes_base" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let u_base: UnixPath = UnixPath.new(b"/srv/sandbox/tenant")
+    let u_untrusted: Vec<u8> = tape_unix_path(mut t)
+    match try u_base.join_checked(UnixPath.new(u_untrusted.view_of())) {
+        .Ok(joined) => {
+            let norm: UnixPathBuf = joined.as_path().normalize()
+            assert norm.as_path().starts_with(u_base)
+            assert norm.as_path().is_valid()
+        },
+        .Err(e) => {
+            assert e.code() >= 1u64 && e.code() <= 4u64
+        },
+    }
+
+    let w_base: WindowsPath = WindowsPath.new(b"C:\\srv\\sandbox\\tenant")
+    let w_untrusted: Vec<u8> = tape_windows_path(mut t)
+    match try w_base.join_checked(WindowsPath.new(w_untrusted.view_of())) {
+        .Ok(joined) => {
+            let norm: WindowsPathBuf = joined.as_path().normalize()
+            assert norm.as_path().starts_with(w_base)
+            assert norm.as_path().is_valid()
+        },
+        .Err(e) => {
+            assert e.code() >= 1u64 && e.code() <= 4u64
+        },
+    }
+}
+
+test "fuzz_hostile_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_hostile_path_bytes(mut t, 96u64)
+    let sl: [u8] = raw.view_of()
+
+    // Unix full exercise
+    let up: UnixPath = UnixPath.new(sl)
+    let _ = up.is_absolute()
+    let _ = up.has_root()
+    let _ = up.is_valid()
+    let _ = up.parent()
+    let _ = up.file_name()
+    let _ = up.file_stem()
+    let _ = up.extension()
+    let un: UnixPathBuf = up.normalize()
+    let _ = un.as_path().normalize()
+    let _ = up.with_windows_encoding()
+    let _ = try UnixPath.new(b"/base").join_checked(up)
+
+    // Forward vs reverse component symmetry even on arbitrary hostile bytes!
+    let uf: Vec<UnixComponent> = []
+    let ufi: UnixComponents = up.components()
+    while ufi.next() is .Some(c) { uf.push(c) }
+    let ub: Vec<UnixComponent> = []
+    let ubi: UnixComponents = up.components()
+    while ubi.next_back() is .Some(c) { ub.push(c) }
+    assert uf.len() == ub.len()
+
+    // Windows full exercise
+    let wp: WindowsPath = WindowsPath.new(sl)
+    let _ = wp.is_absolute()
+    let _ = wp.has_root()
+    let _ = wp.is_valid()
+    let _ = wp.is_valid_strict()
+    let _ = wp.parent()
+    let _ = wp.file_name()
+    let _ = wp.file_stem()
+    let _ = wp.extension()
+    let wn: WindowsPathBuf = wp.normalize()
+    let _ = wn.as_path().normalize()
+    let _ = wp.with_unix_encoding()
+    let _ = try WindowsPath.new(b"C:\\base").join_checked(wp)
+
+    // TypedPath + UTF-8 check
+    let tp: TypedPath = TypedPath.derive(sl)
+    let _ = tp.normalize()
+    let _ = try Utf8UnixPathBuf.from_bytes(sl)
+    let _ = try Utf8WindowsPathBuf.from_bytes(sl)
+}

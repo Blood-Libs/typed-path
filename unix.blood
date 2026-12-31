@@ -1,0 +1,1392 @@
+/// Pure Unix / POSIX path types (`UnixPath`, `UnixPathBuf`, `UnixComponent`,
+/// `UnixComponents`, `UnixAncestors`) with 100% `typed-path 0.13.0` parity,
+/// SIMD-accelerated scanning, and `@budget(max_heap_allocs: 0)` hot paths.
+namespace typed_path
+
+// Inline stack depth for zero-allocation lexical normalization (depths > 128 spill to Vec).
+priv const UNIX_NORM_INLINE_CAP: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// UnixComponent
+// ---------------------------------------------------------------------------
+
+/// A single component of a Unix path, zero-copy borrowing the underlying byte slice
+/// (mirrors `typed_path::UnixComponent`).
+@derive(Copy)
+pub enum UnixComponent {
+    /// The root directory component (`/`).
+    RootDir,
+    /// Current directory component (`.`), emitted only at the beginning of a relative path.
+    CurDir,
+    /// Parent directory component (`..`).
+    ParentDir,
+    /// A normal path segment (e.g. `usr`, `file.txt`).
+    Normal([u8]),
+}
+
+/// Returns the root directory component (`UnixComponent.RootDir`).
+@inline
+pub fn UnixComponent.root() -> UnixComponent {
+    .RootDir
+}
+
+/// Returns the parent directory component (`UnixComponent.ParentDir`).
+@inline
+pub fn UnixComponent.parent() -> UnixComponent {
+    .ParentDir
+}
+
+/// Returns the current directory component (`UnixComponent.CurDir`).
+@inline
+pub fn UnixComponent.current() -> UnixComponent {
+    .CurDir
+}
+
+/// Parse a byte slice containing exactly one [[UnixComponent]]
+/// (mirrors `UnixComponent::try_from(&[u8])`).
+pub fn UnixComponent.parse(path: [u8]) -> UnixComponent fails { ParseError } {
+    let comps: UnixComponents = UnixComponents.new(path)
+    let first: UnixCompSpan = match comps.next_span() {
+        .Some(sp) => sp,
+        .None => fail ParseError.Empty,
+    }
+    if comps.next_span() is .Some(_) {
+        fail ParseError.MoreThanOneComponent
+    }
+    span_to_unix_comp(path, first)
+}
+
+/// Extract the underlying byte slice of `c`.
+@inline
+pub fn UnixComponent.as_bytes(c: UnixComponent) -> [u8] {
+    match c {
+        .RootDir => b"/",
+        .CurDir => b".",
+        .ParentDir => b"..",
+        .Normal(seg) => seg,
+    }
+}
+
+/// Wrap `c`'s bytes as a [[UnixPath]].
+@inline
+pub fn UnixComponent.as_path(c: UnixComponent) -> UnixPath {
+    UnixPath.new(c.as_bytes())
+}
+
+/// Byte length of `c`.
+@inline
+pub fn UnixComponent.len(c: UnixComponent) -> u64 {
+    c.as_bytes().len()
+}
+
+/// Returns `true` if `c` is empty (always `false` for parsed components).
+@inline
+pub fn UnixComponent.is_empty(c: UnixComponent) -> bool {
+    c.len() == 0u64
+}
+
+/// Returns `true` if `c` is `UnixComponent.RootDir`.
+@inline
+pub fn UnixComponent.is_root(c: UnixComponent) -> bool {
+    c is .RootDir
+}
+
+/// Returns `true` if `c` is `UnixComponent.Normal(_)`.
+@inline
+pub fn UnixComponent.is_normal(c: UnixComponent) -> bool {
+    c is .Normal(_)
+}
+
+/// Returns `true` if `c` is `UnixComponent.ParentDir`.
+@inline
+pub fn UnixComponent.is_parent(c: UnixComponent) -> bool {
+    c is .ParentDir
+}
+
+/// Returns `true` if `c` is `UnixComponent.CurDir`.
+@inline
+pub fn UnixComponent.is_current(c: UnixComponent) -> bool {
+    c is .CurDir
+}
+
+/// Returns `true` if `c` contains no disallowed Unix filename bytes (`'/'` or `'\0'`).
+@inline
+pub fn UnixComponent.is_valid(c: UnixComponent) -> bool {
+    match c {
+        .RootDir | .CurDir | .ParentDir => true,
+        .Normal(seg) => !has_unix_disallowed_simd(seg),
+    }
+}
+
+/// Variant rank matching Rust `#[derive(Ord)]` declaration order (`RootDir < CurDir < ParentDir < Normal`).
+@inline
+priv fn unix_comp_rank(c: UnixComponent) -> u64 {
+    match c {
+        .RootDir => 0u64,
+        .CurDir => 1u64,
+        .ParentDir => 2u64,
+        .Normal(_) => 3u64,
+    }
+}
+
+impl std.Eq for UnixComponent {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .RootDir => b is .RootDir,
+            .CurDir => b is .CurDir,
+            .ParentDir => b is .ParentDir,
+            .Normal(sa) => match b {
+                .Normal(sb) => std.bytes.eq(sa, sb),
+                _ => false,
+            },
+        }
+    }
+}
+
+impl std.Ord for UnixComponent {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ra: u64 = unix_comp_rank(a)
+        let rb: u64 = unix_comp_rank(b)
+        if ra < rb {
+            return .Less
+        }
+        if ra > rb {
+            return .Greater
+        }
+        match a {
+            .Normal(sa) => match b {
+                .Normal(sb) => std.bytes.cmp(sa, sb),
+                _ => .Equal,
+            },
+            _ => .Equal,
+        }
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Span Representation (Zero-Alloc Offset Tracking)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct UnixCompSpan {
+    pub kind: u8, // 0=RootDir, 1=CurDir, 2=ParentDir, 3=Normal
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Skip repeated `'/'` and `'.'` segments from the front of `src[pos0..end]`.
+@inline
+pub fn unix_move_front(src: [u8], pos0: u64, end: u64) -> u64 {
+    let pos: u64 = pos0
+    while pos < end {
+        let b: u8 = src[pos]
+        if b == UNIX_SEPARATOR {
+            pos += 1u64
+        } else if b == 0x2Eu8 && (pos + 1u64 == end || src[pos + 1u64] == UNIX_SEPARATOR) {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Skip trailing `'/'` and `'/.'` / leading `'.'` segments from the back of `src[start..end0]`.
+@inline
+pub fn unix_move_back(src: [u8], start: u64, end0: u64) -> u64 {
+    let end: u64 = end0
+    while end > start {
+        while end > start && src[end - 1u64] == UNIX_SEPARATOR {
+            end -= 1u64
+        }
+        if end > start && src[end - 1u64] == 0x2Eu8 {
+            let before_dot: u64 = end - 1u64
+            if before_dot == start || src[before_dot - 1u64] == UNIX_SEPARATOR {
+                end = before_dot
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    end
+}
+
+// ---------------------------------------------------------------------------
+// UnixComponents (Bidirectional Zero-Alloc Iterator)
+// ---------------------------------------------------------------------------
+
+/// Bidirectional zero-allocation iterator over [[UnixComponent]]s of a [[UnixPath]]
+/// (mirrors `typed_path::UnixComponents`).
+@derive(Copy)
+pub struct UnixComponents {
+    priv src: [u8],
+    priv start: u64,
+    priv end: u64,
+    priv at_beginning: bool,
+}
+
+/// Create a new [[UnixComponents]] iterator over `path`.
+@inline
+pub fn UnixComponents.new(path: [u8]) -> UnixComponents {
+    UnixComponents {
+        src: path,
+        start: 0u64,
+        end: path.len(),
+        at_beginning: true,
+    }
+}
+
+/// Byte slice of the unconsumed portion of the path.
+@inline
+pub fn UnixComponents.as_bytes(c: UnixComponents) -> [u8] {
+    c.src[c.start..c.end]
+}
+
+/// Byte start offset of the remaining unconsumed portion within the source buffer.
+@inline
+pub fn UnixComponents.remaining_start(c: UnixComponents) -> u64 {
+    c.start
+}
+
+/// Byte end offset of the remaining unconsumed portion within the source buffer.
+@inline
+pub fn UnixComponents.remaining_end(c: UnixComponents) -> u64 {
+    c.end
+}
+
+/// Unconsumed portion of the path as a [[UnixPath]].
+@inline
+pub fn UnixComponents.as_path(c: UnixComponents) -> UnixPath {
+    UnixPath.new(c.src[c.start..c.end])
+}
+
+/// Returns `true` if the remaining path starts with the root directory (`/`).
+@inline
+pub fn UnixComponents.has_root(c: UnixComponents) -> bool {
+    c.at_beginning && c.start < c.end && c.src[c.start] == UNIX_SEPARATOR
+}
+
+/// On Unix, `is_absolute` is equivalent to `has_root`.
+@inline
+pub fn UnixComponents.is_absolute(c: UnixComponents) -> bool {
+    c.has_root()
+}
+
+/// Advance from the front and return the component's kind and exact `[start, end)` byte span.
+@inline
+pub fn UnixComponents.next_span(mut c: UnixComponents) -> Option<UnixCompSpan> {
+    let s: u64 = c.start
+    let e: u64 = c.end
+    if s >= e {
+        return .None
+    }
+    let b0: u8 = c.src[s]
+    if c.at_beginning {
+        c.at_beginning = false
+        if b0 == UNIX_SEPARATOR {
+            c.start = unix_move_front(c.src, s + 1u64, e)
+            return .Some(UnixCompSpan { kind: 0u8, start: s, end: s + 1u64 })
+        }
+        if b0 == 0x2Eu8 {
+            if s + 1u64 == e || c.src[s + 1u64] == UNIX_SEPARATOR {
+                c.start = unix_move_front(c.src, s + 1u64, e)
+                return .Some(UnixCompSpan { kind: 1u8, start: s, end: s + 1u64 })
+            }
+            if s + 2u64 <= e && c.src[s + 1u64] == 0x2Eu8 && (s + 2u64 == e || c.src[s + 2u64] == UNIX_SEPARATOR) {
+                c.start = unix_move_front(c.src, s + 2u64, e)
+                return .Some(UnixCompSpan { kind: 2u8, start: s, end: s + 2u64 })
+            }
+        }
+        let sep_pos: u64 = find_byte_simd(c.src[0u64..e], s, UNIX_SEPARATOR)
+        c.start = unix_move_front(c.src, sep_pos, e)
+        return .Some(UnixCompSpan { kind: 3u8, start: s, end: sep_pos })
+    }
+    if b0 == UNIX_SEPARATOR {
+        return .None
+    }
+    if b0 == 0x2Eu8 && s + 2u64 <= e && c.src[s + 1u64] == 0x2Eu8 && (s + 2u64 == e || c.src[s + 2u64] == UNIX_SEPARATOR) {
+        c.start = unix_move_front(c.src, s + 2u64, e)
+        return .Some(UnixCompSpan { kind: 2u8, start: s, end: s + 2u64 })
+    }
+    let sep_pos: u64 = find_byte_simd(c.src[0u64..e], s, UNIX_SEPARATOR)
+    c.start = unix_move_front(c.src, sep_pos, e)
+    .Some(UnixCompSpan { kind: 3u8, start: s, end: sep_pos })
+}
+
+/// Advance from the back and return the component's kind and exact `[start, end)` byte span.
+@inline
+pub fn UnixComponents.next_back_span(mut c: UnixComponents) -> Option<UnixCompSpan> {
+    let s: u64 = c.start
+    let orig_e: u64 = c.end
+    if s >= orig_e {
+        return .None
+    }
+    let trimmed: u64 = unix_move_back(c.src, s, orig_e)
+    if trimmed == s {
+        if !c.at_beginning {
+            return .None
+        }
+        let b0: u8 = c.src[s]
+        if b0 == UNIX_SEPARATOR {
+            c.end = s
+            return .Some(UnixCompSpan { kind: 0u8, start: s, end: s + 1u64 })
+        }
+        if b0 == 0x2Eu8 && (s + 1u64 == orig_e || c.src[s + 1u64] == UNIX_SEPARATOR) {
+            c.end = s
+            return .Some(UnixCompSpan { kind: 1u8, start: s, end: s + 1u64 })
+        }
+        return .None
+    }
+    let last_sep: Option<u64> = rfind_byte_simd(c.src, s, trimmed, UNIX_SEPARATOR)
+    let seg_start: u64 = match last_sep {
+        .Some(idx) => idx + 1u64,
+        .None => s,
+    }
+    let prefix_end: u64 = seg_start
+    let kind: u8 = if trimmed - seg_start == 2u64 && c.src[seg_start] == 0x2Eu8 && c.src[seg_start + 1u64] == 0x2Eu8 {
+        2u8
+    } else {
+        3u8
+    }
+    let new_end: u64 = unix_move_back(c.src, s, prefix_end)
+    let starts_root_or_cur: bool = c.at_beginning && prefix_end > s && (
+        c.src[s] == UNIX_SEPARATOR
+        || (c.src[s] == 0x2Eu8 && (s + 1u64 == prefix_end || c.src[s + 1u64] == UNIX_SEPARATOR))
+    )
+    if starts_root_or_cur && new_end == s {
+        c.end = s + 1u64
+    } else {
+        c.end = new_end
+    }
+    .Some(UnixCompSpan { kind, start: seg_start, end: trimmed })
+}
+
+@inline
+priv fn span_to_unix_comp(src: [u8], sp: UnixCompSpan) -> UnixComponent {
+    if sp.kind == 0u8 {
+        .RootDir
+    } else if sp.kind == 1u8 {
+        .CurDir
+    } else if sp.kind == 2u8 {
+        .ParentDir
+    } else {
+        .Normal(src[sp.start..sp.end])
+    }
+}
+
+/// Materialize a [[UnixComponent]] from a [[UnixCompSpan]] borrowing directly from `src`.
+@inline
+pub fn unix_component_from_span(src: [u8], sp: UnixCompSpan) -> UnixComponent {
+    span_to_unix_comp(src, sp)
+}
+
+/// Yield the next [[UnixComponent]] from the front of the path.
+@inline
+pub fn UnixComponents.next(mut c: UnixComponents) -> Option<UnixComponent> {
+    match c.next_span() {
+        .Some(sp) => .Some(span_to_unix_comp(c.src, sp)),
+        .None => .None,
+    }
+}
+
+/// Yield the next [[UnixComponent]] from the back of the path.
+@inline
+pub fn UnixComponents.next_back(mut c: UnixComponents) -> Option<UnixComponent> {
+    match c.next_back_span() {
+        .Some(sp) => .Some(span_to_unix_comp(c.src, sp)),
+        .None => .None,
+    }
+}
+
+/// Component-wise equality between two [[UnixComponents]] iterators
+/// (matches `UnixComponents::eq` by re-iterating remaining slices).
+pub fn UnixComponents.eq_components(a: UnixComponents, b: UnixComponents) -> bool {
+    let ia: UnixComponents = UnixComponents.new(a.as_bytes())
+    let ib: UnixComponents = UnixComponents.new(b.as_bytes())
+    while true {
+        match ia.next() {
+            .Some(ca) => match ib.next() {
+                .Some(cb) => if ca != cb { return false },
+                .None => return false,
+            },
+            .None => return ib.next() is .None,
+        }
+    }
+    true
+}
+
+/// Component-wise lexicographical ordering between two [[UnixComponents]] iterators.
+pub fn UnixComponents.cmp_components(a: UnixComponents, b: UnixComponents) -> Ordering {
+    let ia: UnixComponents = UnixComponents.new(a.as_bytes())
+    let ib: UnixComponents = UnixComponents.new(b.as_bytes())
+    while true {
+        match ia.next() {
+            .Some(ca) => match ib.next() {
+                .Some(cb) => {
+                    let ord: Ordering = std.Ord.cmp(ca, cb)
+                    if !(ord is .Equal) {
+                        return ord
+                    }
+                },
+                .None => return .Greater,
+            },
+            .None => match ib.next() {
+                .Some(_) => return .Less,
+                .None => return .Equal,
+            },
+        }
+    }
+    .Equal
+}
+
+impl std.Eq for UnixComponents {
+    fn eq(a: Self, b: Self) -> bool {
+        a.eq_components(b)
+    }
+}
+
+impl std.Ord for UnixComponents {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        a.cmp_components(b)
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// UnixAncestors
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over a [[UnixPath]] and its ancestor paths.
+@derive(Copy)
+pub struct UnixAncestors {
+    priv src: [u8],
+    priv end: u64,
+    priv done: bool,
+}
+
+/// Yield the current path and advance to its [[UnixPath.parent]].
+@inline
+pub fn UnixAncestors.next(mut a: UnixAncestors) -> Option<UnixPath> {
+    if a.done {
+        return .None
+    }
+    let cur_end: u64 = a.end
+    let comps: UnixComponents = UnixComponents.new(a.src[0u64..cur_end])
+    match comps.next_back_span() {
+        .Some(sp) => {
+            if sp.kind != 0u8 {
+                a.end = comps.remaining_end()
+            } else {
+                a.done = true
+            }
+        },
+        .None => a.done = true,
+    }
+    .Some(UnixPath.new(a.src[0u64..cur_end]))
+}
+
+// ---------------------------------------------------------------------------
+// Core Unix Push / Push-Checked / Normalize Primitives
+// ---------------------------------------------------------------------------
+
+/// Append `path` onto `cur` using exact `typed-path 0.13.0` `UnixEncoding::push` rules.
+pub fn unix_push_bytes(mut cur: std.bytes.Bytes, path: [u8]) {
+    if path.len() == 0u64 {
+        return
+    }
+    if path[0u64] == UNIX_SEPARATOR {
+        cur.clear()
+    } else if cur.len() > 0u64 && cur.byte(cur.len() - 1u64) != UNIX_SEPARATOR {
+        cur.push_byte(UNIX_SEPARATOR)
+    }
+    cur.push_bytes(path)
+}
+
+/// Validate `path` under exact `UnixEncoding::push_checked` rules without mutating anything.
+pub fn unix_check_push_bytes(path: [u8]) fails { CheckedPathError } {
+    let normal_cnt: u64 = 0u64
+    let comps: UnixComponents = UnixComponents.new(path)
+    while comps.next() is .Some(comp) {
+        match comp {
+            .RootDir => fail CheckedPathError.UnexpectedRoot,
+            .ParentDir => {
+                if normal_cnt == 0u64 {
+                    fail CheckedPathError.PathTraversalAttack
+                }
+                normal_cnt -= 1u64
+            },
+            .Normal(seg) => {
+                if has_unix_disallowed_simd(seg) {
+                    fail CheckedPathError.InvalidFilename
+                }
+                normal_cnt += 1u64
+            },
+            .CurDir => {},
+        }
+    }
+}
+
+/// Checked push onto `cur` (atomic on error: `cur` is untouched if `path` fails validation).
+pub fn unix_push_checked_bytes(mut cur: std.bytes.Bytes, path: [u8]) fails { CheckedPathError } {
+    unix_check_push_bytes(path)?
+    unix_push_bytes(mut cur, path)
+}
+
+/// Compute normalized Unix path into `out` (appending after clearing `out`).
+/// Zero heap allocations when `out` has capacity `>= path.len()` and depth `<= 128`.
+pub fn unix_normalize_into(path: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let has_root: bool = false
+    let inline_starts: [u64; 128] = [0u64; 128]
+    let inline_ends: [u64; 128] = [0u64; 128]
+    let inline_len: u64 = 0u64
+    let overflow: Vec<u64> = [] // stays empty (0 heap allocs) when depth <= 128
+
+    let comps: UnixComponents = UnixComponents.new(path)
+    while comps.next_span() is .Some(sp) {
+        if sp.kind == 0u8 {
+            has_root = true
+        } else if sp.kind == 3u8 {
+            if overflow.len() == 0u64 && inline_len < UNIX_NORM_INLINE_CAP {
+                inline_starts[inline_len] = sp.start
+                inline_ends[inline_len] = sp.end
+                inline_len += 1u64
+            } else {
+                overflow.push(sp.start)
+                overflow.push(sp.end)
+            }
+        } else if sp.kind == 2u8 {
+            if overflow.len() >= 2u64 {
+                let _ = overflow.pop() ?? 0u64
+                let _ = overflow.pop() ?? 0u64
+            } else if inline_len > 0u64 {
+                inline_len -= 1u64
+            }
+        }
+    }
+
+    if has_root {
+        out.push_byte(UNIX_SEPARATOR)
+    }
+    let i: u64 = 0u64
+    while i < inline_len {
+        if i > 0u64 {
+            out.push_byte(UNIX_SEPARATOR)
+        }
+        out.push_bytes(path[inline_starts[i]..inline_ends[i]])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let ov_n: u64 = overflow.len()
+    while j + 1u64 < ov_n {
+        if inline_len > 0u64 || j > 0u64 {
+            out.push_byte(UNIX_SEPARATOR)
+        }
+        out.push_bytes(path[overflow[j]..overflow[j + 1u64]])
+        j += 2u64
+    }
+}
+
+/// Normalize Unix path directly into a caller-supplied fixed byte slice `out`
+/// with strictly zero heap allocations (supports depths up to 128).
+pub fn unix_normalize_into_slice(path: [u8], mut out: [u8]) -> u64 fails { PathError } {
+    let has_root: bool = false
+    let inline_starts: [u64; 128] = [0u64; 128]
+    let inline_ends: [u64; 128] = [0u64; 128]
+    let inline_len: u64 = 0u64
+
+    let comps: UnixComponents = UnixComponents.new(path)
+    while comps.next_span() is .Some(sp) {
+        if sp.kind == 0u8 {
+            has_root = true
+        } else if sp.kind == 3u8 {
+            if inline_len >= UNIX_NORM_INLINE_CAP {
+                fail PathError.BufferTooSmall { needed: path.len(), available: out.len() }
+            }
+            inline_starts[inline_len] = sp.start
+            inline_ends[inline_len] = sp.end
+            inline_len += 1u64
+        } else if sp.kind == 2u8 {
+            if inline_len > 0u64 {
+                inline_len -= 1u64
+            }
+        }
+    }
+
+    let needed: u64 = if has_root { 1u64 } else { 0u64 }
+    let i: u64 = 0u64
+    while i < inline_len {
+        if i > 0u64 {
+            needed += 1u64
+        }
+        needed += inline_ends[i] - inline_starts[i]
+        i += 1u64
+    }
+    if needed > out.len() {
+        fail PathError.BufferTooSmall { needed, available: out.len() }
+    }
+
+    let pos: u64 = 0u64
+    if has_root {
+        out[pos] = UNIX_SEPARATOR
+        pos += 1u64
+    }
+    let k: u64 = 0u64
+    while k < inline_len {
+        if k > 0u64 {
+            out[pos] = UNIX_SEPARATOR
+            pos += 1u64
+        }
+        let seg_len: u64 = inline_ends[k] - inline_starts[k]
+        copy_bytes_slice(path, inline_starts[k], mut out, pos, seg_len)
+        pos += seg_len
+        k += 1u64
+    }
+    pos
+}
+
+/// Exact `typed-path 0.13.0` `UnixEncoding::hash` (normalizes repeated `/` and `/.`).
+@overflow(wrap)
+pub fn unix_hash_bytes(path: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let prime: u64 = 0x0100_0000_01b3u64
+    let comps: UnixComponents = UnixComponents.new(path)
+    let total: u64 = 0u64
+    while comps.next() is .Some(comp) {
+        let cb: [u8] = comp.as_bytes()
+        h = (h ^ unix_comp_rank(comp)) * prime
+        let i: u64 = 0u64
+        let n: u64 = cb.len()
+        while i < n {
+            h = (h ^ cb[i].to_u64()) * prime
+            i += 1u64
+        }
+        total += n
+    }
+    (h ^ total) * prime
+}
+
+// ---------------------------------------------------------------------------
+// UnixPath (Zero-Copy Borrowed Byte-Slice Wrapper)
+// ---------------------------------------------------------------------------
+
+/// Borrowed Unix path slice (zero-copy, mirrors `typed_path::UnixPath`).
+@derive(Copy)
+pub struct UnixPath {
+    priv bytes: [u8],
+}
+
+/// Wrap a byte slice as a [[UnixPath]] with zero copies or allocations.
+@inline
+pub fn UnixPath.new(bytes: [u8]) -> UnixPath {
+    UnixPath { bytes }
+}
+
+/// Wrap a `str` (or `view str`) as a [[UnixPath]] with zero copies or allocations.
+@inline
+pub fn UnixPath.from_str(s: str) -> UnixPath {
+    let b: [u8] = s
+    UnixPath { bytes: b }
+}
+
+/// Underlying byte slice.
+@inline
+pub fn UnixPath.as_bytes(p: UnixPath) -> [u8] {
+    p.bytes
+}
+
+/// Byte length of the path.
+@inline
+pub fn UnixPath.len(p: UnixPath) -> u64 {
+    p.bytes.len()
+}
+
+/// Returns `true` if the path has zero bytes.
+@inline
+pub fn UnixPath.is_empty(p: UnixPath) -> bool {
+    p.bytes.len() == 0u64
+}
+
+/// Convert to an owned UTF-8 `str`, or `.None` if not valid UTF-8.
+@inline
+pub fn UnixPath.to_str(p: UnixPath) -> Option<str> {
+    match try std.bytes.to_str(p.bytes) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Lossy UTF-8 conversion replacing invalid sequences with U+FFFD.
+@inline
+pub fn UnixPath.to_string_lossy(p: UnixPath) -> str {
+    std.text.from_utf8_lossy(p.bytes)
+}
+
+/// Allocate an owned [[UnixPathBuf]] copying `p`'s bytes.
+@inline
+pub fn UnixPath.to_path_buf(p: UnixPath) -> UnixPathBuf {
+    UnixPathBuf.from_bytes(p.bytes)
+}
+
+/// Returns `true` if `p` has a root (`/`).
+@inline
+pub fn UnixPath.has_root(p: UnixPath) -> bool {
+    p.bytes.len() > 0u64 && p.bytes[0u64] == UNIX_SEPARATOR
+}
+
+/// Returns `true` if `p` is absolute (on Unix, identical to `has_root`).
+@inline
+pub fn UnixPath.is_absolute(p: UnixPath) -> bool {
+    p.has_root()
+}
+
+/// Returns `true` if `p` is relative (`!is_absolute`).
+@inline
+pub fn UnixPath.is_relative(p: UnixPath) -> bool {
+    !p.is_absolute()
+}
+
+/// Returns `true` if every component is valid (contains no NUL bytes).
+@inline
+pub fn UnixPath.is_valid(p: UnixPath) -> bool {
+    !has_nul_simd(p.bytes)
+}
+
+/// Always `true` for [[UnixPath]].
+@inline
+pub fn UnixPath.has_unix_encoding(_p: UnixPath) -> bool {
+    true
+}
+
+/// Always `false` for [[UnixPath]].
+@inline
+pub fn UnixPath.has_windows_encoding(_p: UnixPath) -> bool {
+    false
+}
+
+/// Create a bidirectional [[UnixComponents]] iterator over `p`.
+@inline
+pub fn UnixPath.components(p: UnixPath) -> UnixComponents {
+    UnixComponents.new(p.bytes)
+}
+
+/// Create an iterator over `p` and all of its ancestors.
+@inline
+pub fn UnixPath.ancestors(p: UnixPath) -> UnixAncestors {
+    UnixAncestors { src: p.bytes, end: p.bytes.len(), done: false }
+}
+
+/// Returns `p` without its final component, or `.None` if empty or terminating in `/`.
+@inline
+pub fn UnixPath.parent(p: UnixPath) -> Option<UnixPath> {
+    let comps: UnixComponents = p.components()
+    match comps.next_back() {
+        .Some(c) => {
+            if !c.is_root() {
+                .Some(UnixPath.new(comps.as_bytes()))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Internal helper returning the `[start, end)` byte span of `file_name` inside `p.bytes`.
+@inline
+pub fn UnixPath.file_name_span(p: UnixPath) -> Option<UnixCompSpan> {
+    let comps: UnixComponents = p.components()
+    match comps.next_back_span() {
+        .Some(sp) => if sp.kind == 3u8 { .Some(sp) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Final normal component of `p`, or `.None` if empty or ending in `/`, `.`, or `..`.
+@inline
+pub fn UnixPath.file_name(p: UnixPath) -> Option<[u8]> {
+    match p.file_name_span() {
+        .Some(sp) => .Some(p.bytes[sp.start..sp.end]),
+        .None => .None,
+    }
+}
+
+/// Stem (non-extension) portion of `file_name`, matching `typed-path 0.13.0` exact dotfile rules.
+@inline
+pub fn UnixPath.file_stem(p: UnixPath) -> Option<[u8]> {
+    match p.file_name() {
+        .Some(f) => {
+            let ds: DotSplit = rsplit_file_at_dot(f)
+            .Some(f[0u64..ds.stem_end])
+        },
+        .None => .None,
+    }
+}
+
+/// Extension portion of `file_name`, matching `typed-path 0.13.0` exact dotfile rules.
+@inline
+pub fn UnixPath.extension(p: UnixPath) -> Option<[u8]> {
+    match p.file_name() {
+        .Some(f) => {
+            let ds: DotSplit = rsplit_file_at_dot(f)
+            if ds.has_ext {
+                .Some(f[ds.ext_start..f.len()])
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Internal component-wise prefix matching (`iter_after` comparing raw component bytes).
+@inline
+priv fn unix_iter_after(iter0: UnixComponents, base0: UnixComponents) -> Option<UnixComponents> {
+    let iter: UnixComponents = iter0
+    let base: UnixComponents = base0
+    while true {
+        let iter_next: UnixComponents = iter
+        let a: Option<UnixComponent> = iter_next.next()
+        let b: Option<UnixComponent> = base.next()
+        match a {
+            .Some(ca) => match b {
+                .Some(cb) => {
+                    if !std.bytes.eq(ca.as_bytes(), cb.as_bytes()) {
+                        return .None
+                    }
+                    iter = iter_next
+                },
+                .None => return .Some(iter),
+            },
+            .None => match b {
+                .Some(_) => return .None,
+                .None => return .Some(iter),
+            },
+        }
+    }
+    .None
+}
+
+/// Strip component-wise prefix `base` from `p`, returning the remaining relative [[UnixPath]].
+@inline
+pub fn UnixPath.strip_prefix(p: UnixPath, base: UnixPath) -> UnixPath fails { StripPrefixError } {
+    match unix_iter_after(p.components(), base.components()) {
+        .Some(rem) => UnixPath.new(p.bytes[rem.remaining_start()..rem.remaining_end()]),
+        .None => fail StripPrefixError {},
+    }
+}
+
+/// Returns `true` if `base` is a whole-component prefix of `p`.
+@inline
+pub fn UnixPath.starts_with(p: UnixPath, base: UnixPath) -> bool {
+    unix_iter_after(p.components(), base.components()).is_some()
+}
+
+/// Returns `true` if `child` is a whole-component suffix of `p`.
+@inline
+pub fn UnixPath.ends_with(p: UnixPath, child: UnixPath) -> bool {
+    let a: UnixComponents = p.components()
+    let b: UnixComponents = child.components()
+    while true {
+        match b.next_back() {
+            .None => return true,
+            .Some(cb) => match a.next_back() {
+                .Some(ca) => {
+                    if !std.bytes.eq(ca.as_bytes(), cb.as_bytes()) {
+                        return false
+                    }
+                },
+                .None => return false,
+            },
+        }
+    }
+    true
+}
+
+/// Lexically normalize `p` (resolving `.` and `..`, collapsing redundant `/`) into an owned [[UnixPathBuf]].
+pub fn UnixPath.normalize(p: UnixPath) -> UnixPathBuf {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    unix_normalize_into(p.bytes, mut out)
+    UnixPathBuf { inner: move out }
+}
+
+/// Lexically normalize `p` into a caller-reused `std.bytes.Bytes` buffer (0 heap allocs when pre-sized).
+@inline
+pub fn UnixPath.normalize_into(p: UnixPath, mut out: std.bytes.Bytes) {
+    unix_normalize_into(p.bytes, mut out)
+}
+
+/// Lexically normalize `p` into a fixed byte slice `out` (0 heap allocs).
+@inline
+pub fn UnixPath.normalize_into_slice(p: UnixPath, mut out: [u8]) -> u64 fails { PathError } {
+    unix_normalize_into_slice(p.bytes, mut out)?
+}
+
+/// Join `other` onto `p`, returning a new [[UnixPathBuf]].
+pub fn UnixPath.join(p: UnixPath, other: UnixPath) -> UnixPathBuf {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len() + other.bytes.len() + 1u64)
+    p.join_into(other, mut out)
+    UnixPathBuf { inner: move out }
+}
+
+/// Join `other` onto `p` into a caller-reused `std.bytes.Bytes` buffer (0 heap allocs when pre-sized).
+@inline
+pub fn UnixPath.join_into(p: UnixPath, other: UnixPath, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(p.bytes)
+    unix_push_bytes(mut out, other.bytes)
+}
+
+/// Safely join untrusted `other` onto `p`, rejecting root replacement, invalid bytes, and `..` traversal.
+pub fn UnixPath.join_checked(p: UnixPath, other: UnixPath) -> UnixPathBuf fails { CheckedPathError } {
+    unix_check_push_bytes(other.bytes)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len() + other.bytes.len() + 1u64)
+    out.push_bytes(p.bytes)
+    unix_push_bytes(mut out, other.bytes)
+    UnixPathBuf { inner: move out }
+}
+
+/// Safely join untrusted `other` onto `p` into a caller-reused buffer (0 heap allocs when pre-sized).
+@inline
+pub fn UnixPath.join_checked_into(p: UnixPath, other: UnixPath, mut out: std.bytes.Bytes) fails { CheckedPathError } {
+    unix_check_push_bytes(other.bytes)?
+    out.clear()
+    out.push_bytes(p.bytes)
+    unix_push_bytes(mut out, other.bytes)
+}
+
+/// Return a new [[UnixPathBuf]] with `file_name` replaced (or appended if none).
+pub fn UnixPath.with_file_name(p: UnixPath, file_name: [u8]) -> UnixPathBuf {
+    let buf: UnixPathBuf = p.to_path_buf()
+    buf.set_file_name(file_name)
+    buf
+}
+
+/// Return a new [[UnixPathBuf]] with `extension` replaced/added/removed.
+pub fn UnixPath.with_extension(p: UnixPath, extension: [u8]) -> UnixPathBuf {
+    let buf: UnixPathBuf = p.to_path_buf()
+    let _ = buf.set_extension(extension)
+    buf
+}
+
+/// Convert `p` to a [[UnixPathBuf]] preserving bytes (same-encoding no-op copy).
+@inline
+pub fn UnixPath.with_unix_encoding(p: UnixPath) -> UnixPathBuf {
+    p.to_path_buf()
+}
+
+/// Convert `p` to a [[UnixPathBuf]] while validating every normal component.
+pub fn UnixPath.with_unix_encoding_checked(p: UnixPath) -> UnixPathBuf fails { CheckedPathError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    let comps: UnixComponents = p.components()
+    while comps.next() is .Some(comp) {
+        match comp {
+            .RootDir => unix_push_bytes(mut out, UNIX_SEPARATOR_STR),
+            .CurDir => unix_push_bytes(mut out, CURRENT_DIR_STR),
+            .ParentDir => unix_push_bytes(mut out, PARENT_DIR_STR),
+            .Normal(seg) => unix_push_checked_bytes(mut out, seg)?,
+        }
+    }
+    UnixPathBuf { inner: move out }
+}
+
+/// Convert `p` from Unix encoding to Windows encoding into a reusable buffer `out`
+/// (exact `typed-path 0.13.0` `with_windows_encoding` semantics; 0 heap allocs when pre-sized).
+pub fn UnixPath.with_windows_encoding_into(p: UnixPath, mut out: std.bytes.Bytes) {
+    out.clear()
+    // Fast-path check: if no normal component starts with '\' or a Windows drive prefix `<alpha>:`,
+    // emitting directly is bit-for-bit identical to pushing every component through WindowsEncoding::push.
+    let simple: bool = true
+    let scan: UnixComponents = p.components()
+    while scan.next_span() is .Some(sp) {
+        if sp.kind == 3u8 {
+            let seg: [u8] = p.bytes[sp.start..sp.end]
+            if seg.len() > 0u64 && (
+                seg[0u64] == WINDOWS_SEPARATOR
+                || seg[seg.len() - 1u64] == WINDOWS_SEPARATOR
+                || (seg.len() >= 2u64 && is_drive_letter_byte(seg[0u64]) && seg[1u64] == 0x3Au8)
+            ) {
+                simple = false
+                break
+            }
+        }
+    }
+    if simple {
+        let comps: UnixComponents = p.components()
+        let need_sep: bool = false
+        while comps.next_span() is .Some(sp) {
+            if sp.kind == 0u8 {
+                out.clear()
+                out.push_byte(WINDOWS_SEPARATOR)
+                need_sep = false
+            } else {
+                if need_sep {
+                    out.push_byte(WINDOWS_SEPARATOR)
+                }
+                if sp.kind == 1u8 {
+                    out.push_byte(0x2Eu8)
+                } else if sp.kind == 2u8 {
+                    out.push_str(PARENT_DIR_STR)
+                } else {
+                    out.push_bytes(p.bytes[sp.start..sp.end])
+                }
+                need_sep = true
+            }
+        }
+        return
+    }
+    let comps: UnixComponents = p.components()
+    while comps.next() is .Some(comp) {
+        match comp {
+            .RootDir => windows_push_bytes(mut out, WINDOWS_SEPARATOR_STR),
+            .CurDir => windows_push_bytes(mut out, CURRENT_DIR_STR),
+            .ParentDir => windows_push_bytes(mut out, PARENT_DIR_STR),
+            .Normal(seg) => windows_push_bytes(mut out, seg),
+        }
+    }
+}
+
+/// Convert `p` from Unix encoding to an owned [[WindowsPathBuf]].
+pub fn UnixPath.with_windows_encoding(p: UnixPath) -> WindowsPathBuf {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    p.with_windows_encoding_into(mut out)
+    WindowsPathBuf { inner: move out }
+}
+
+/// Alias for [[UnixPath.with_windows_encoding]].
+@inline
+pub fn UnixPath.to_windows(p: UnixPath) -> WindowsPathBuf {
+    p.with_windows_encoding()
+}
+
+/// Convert `p` from Unix encoding to a checked [[WindowsPathBuf]]
+/// (rejects Windows disallowed characters and embedded Windows prefixes like `/path/c:/foo`).
+pub fn UnixPath.with_windows_encoding_checked(p: UnixPath) -> WindowsPathBuf fails { CheckedPathError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    let comps: UnixComponents = p.components()
+    while comps.next() is .Some(comp) {
+        match comp {
+            .RootDir => windows_push_bytes(mut out, WINDOWS_SEPARATOR_STR),
+            .CurDir => windows_push_bytes(mut out, CURRENT_DIR_STR),
+            .ParentDir => windows_push_bytes(mut out, PARENT_DIR_STR),
+            .Normal(seg) => windows_push_checked_bytes(mut out, seg)?,
+        }
+    }
+    WindowsPathBuf { inner: move out }
+}
+
+/// Pure `absolutize` using an explicit `cwd`: if `p` is absolute, returns `p.normalize()`;
+/// otherwise joins `p` onto `cwd`, ensures the result is absolute, and normalizes it.
+pub fn UnixPath.absolutize(p: UnixPath, cwd: UnixPath) -> UnixPathBuf fails { PathError } {
+    if p.is_absolute() {
+        return p.normalize()
+    }
+    let joined: UnixPathBuf = cwd.join(p)
+    if !joined.as_path().is_absolute() {
+        fail PathError.AmbiguousPath
+    }
+    joined.as_path().normalize()
+}
+
+/// Compute a lexical relative path from `from` to `to` such that
+/// `from.join(rel).normalize() == to.normalize()`.
+pub fn UnixPath.relative_to(from: UnixPath, to: UnixPath) -> UnixPathBuf fails { PathError } {
+    if from.is_absolute() != to.is_absolute() {
+        fail PathError.IncompatibleRoots
+    }
+    let nf: UnixPathBuf = from.normalize()
+    let nt: UnixPathBuf = to.normalize()
+    let fb: [u8] = nf.as_bytes()
+    let tb: [u8] = nt.as_bytes()
+
+    let f_starts: Vec<u64> = []
+    let f_ends: Vec<u64> = []
+    let fc: UnixComponents = UnixComponents.new(fb)
+    while fc.next_span() is .Some(sp) {
+        if sp.kind == 3u8 {
+            f_starts.push(sp.start)
+            f_ends.push(sp.end)
+        }
+    }
+
+    let t_starts: Vec<u64> = []
+    let t_ends: Vec<u64> = []
+    let tc: UnixComponents = UnixComponents.new(tb)
+    while tc.next_span() is .Some(sp) {
+        if sp.kind == 3u8 {
+            t_starts.push(sp.start)
+            t_ends.push(sp.end)
+        }
+    }
+
+    let common: u64 = 0u64
+    let min_len: u64 = if f_starts.len() < t_starts.len() { f_starts.len() } else { t_starts.len() }
+    while common < min_len {
+        if !std.bytes.eq(fb[f_starts[common]..f_ends[common]], tb[t_starts[common]..t_ends[common]]) {
+            break
+        }
+        common += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let up: u64 = common
+    while up < f_starts.len() {
+        if out.len() > 0u64 {
+            out.push_byte(UNIX_SEPARATOR)
+        }
+        out.push_str(PARENT_DIR_STR)
+        up += 1u64
+    }
+    let down: u64 = common
+    while down < t_starts.len() {
+        if out.len() > 0u64 {
+            out.push_byte(UNIX_SEPARATOR)
+        }
+        out.push_bytes(tb[t_starts[down]..t_ends[down]])
+        down += 1u64
+    }
+    if out.len() == 0u64 {
+        out.push_byte(0x2Eu8)
+    }
+    UnixPathBuf { inner: move out }
+}
+
+/// Wrap `p` as a [[TypedPath]].
+@inline
+pub fn UnixPath.to_typed_path(p: UnixPath) -> TypedPath {
+    .Unix(p)
+}
+
+/// Convert `p` into an owned [[TypedPathBuf]].
+@inline
+pub fn UnixPath.to_typed_path_buf(p: UnixPath) -> TypedPathBuf {
+    TypedPathBuf.from_unix(p.bytes)
+}
+
+impl std.Eq for UnixPath {
+    fn eq(a: Self, b: Self) -> bool {
+        a.components().eq_components(b.components())
+    }
+}
+
+impl std.Ord for UnixPath {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        a.components().cmp_components(b.components())
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Hash for UnixPath {
+    fn hash(p: Self) -> u64 {
+        unix_hash_bytes(p.bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UnixPathBuf (Owned Mutable Unix Path)
+// ---------------------------------------------------------------------------
+
+/// Owned, mutable Unix path buffer (mirrors `typed_path::UnixPathBuf`).
+pub struct UnixPathBuf {
+    priv inner: std.bytes.Bytes,
+}
+
+/// Allocate an empty [[UnixPathBuf]].
+@inline
+pub fn UnixPathBuf.new() -> UnixPathBuf {
+    UnixPathBuf { inner: std.bytes.Bytes.new() }
+}
+
+/// Allocate an empty [[UnixPathBuf]] with pre-reserved byte capacity.
+@inline
+pub fn UnixPathBuf.with_capacity(cap: u64) -> UnixPathBuf {
+    UnixPathBuf { inner: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Create a [[UnixPathBuf]] copying bytes from `bytes`.
+@inline
+pub fn UnixPathBuf.from_bytes(bytes: [u8]) -> UnixPathBuf {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    UnixPathBuf { inner: move b }
+}
+
+/// Create a [[UnixPathBuf]] taking ownership of `v` without copying.
+@inline
+pub fn UnixPathBuf.from_vec(move v: Vec<u8>) -> UnixPathBuf {
+    UnixPathBuf { inner: std.bytes.Bytes.from_vec(move v) }
+}
+
+/// Create a [[UnixPathBuf]] from a UTF-8 `str`.
+@inline
+pub fn UnixPathBuf.from_str(s: str) -> UnixPathBuf {
+    let b: [u8] = s
+    UnixPathBuf.from_bytes(b)
+}
+
+/// Borrow `p` as a zero-copy [[UnixPath]].
+@inline
+pub fn UnixPathBuf.as_path(p: UnixPathBuf) -> UnixPath {
+    UnixPath.new(p.inner.view_of())
+}
+
+/// Borrow `p`'s underlying bytes.
+@inline
+pub fn UnixPathBuf.as_bytes(p: UnixPathBuf) -> [u8] {
+    p.inner.view_of()
+}
+
+/// Consume `p`, yielding its underlying `Vec<u8>` without copying.
+@inline
+pub fn UnixPathBuf.into_vec(move p: UnixPathBuf) -> Vec<u8> {
+    p.inner.into_vec()
+}
+
+/// Byte length of `p`.
+@inline
+pub fn UnixPathBuf.len(p: UnixPathBuf) -> u64 {
+    p.inner.len()
+}
+
+/// Returns `true` if `p` is empty.
+@inline
+pub fn UnixPathBuf.is_empty(p: UnixPathBuf) -> bool {
+    p.inner.is_empty()
+}
+
+/// Current byte capacity of the underlying buffer.
+@inline
+pub fn UnixPathBuf.capacity(p: UnixPathBuf) -> u64 {
+    p.inner.cap()
+}
+
+/// Clear all bytes while retaining allocated capacity.
+@inline
+pub fn UnixPathBuf.clear(mut p: UnixPathBuf) {
+    p.inner.clear()
+}
+
+/// Reserve room for at least `additional` more bytes.
+@inline
+pub fn UnixPathBuf.reserve(mut p: UnixPathBuf, additional: u64) {
+    p.inner.reserve(additional)
+}
+
+/// Extend `p` with `path` (replaces `p` if `path` is absolute).
+@inline
+pub fn UnixPathBuf.push(mut p: UnixPathBuf, path: [u8]) {
+    unix_push_bytes(mut p.inner, path)
+}
+
+/// Extend `p` with untrusted `path` under checked traversal/validity rules.
+@inline
+pub fn UnixPathBuf.push_checked(mut p: UnixPathBuf, path: [u8]) fails { CheckedPathError } {
+    unix_push_checked_bytes(mut p.inner, path)?
+}
+
+/// Truncate `p` to its `parent()`. Returns `true` if truncated, `false` otherwise.
+@inline
+pub fn UnixPathBuf.pop(mut p: UnixPathBuf) -> bool {
+    let new_len: Option<u64> = match p.as_path().parent() {
+        .Some(par) => .Some(par.len()),
+        .None => .None,
+    }
+    match new_len {
+        .Some(l) => {
+            p.inner.truncate(l)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Replace `file_name` (or push if `file_name()` is `.None`).
+pub fn UnixPathBuf.set_file_name(mut p: UnixPathBuf, file_name: [u8]) {
+    if p.as_path().file_name().is_some() {
+        let _ = p.pop()
+    }
+    p.push(file_name)
+}
+
+/// Replace, add, or remove `extension`. Discards trailing separators/`/.` after the file name.
+pub fn UnixPathBuf.set_extension(mut p: UnixPathBuf, extension: [u8]) -> bool {
+    let end_of_stem: Option<u64> = match p.as_path().file_name_span() {
+        .Some(sp) => {
+            let ds: DotSplit = rsplit_file_at_dot(p.inner.view_of()[sp.start..sp.end])
+            .Some(sp.start + ds.stem_end)
+        },
+        .None => .None,
+    }
+    match end_of_stem {
+        .None => false,
+        .Some(end_pos) => {
+            p.inner.truncate(end_pos)
+            if extension.len() > 0u64 {
+                p.inner.push_byte(0x2Eu8)
+                p.inner.push_bytes(extension)
+            }
+            true
+        },
+    }
+}
+
+// Delegating inspection & transformation methods on UnixPathBuf
+@inline pub fn UnixPathBuf.to_str(p: UnixPathBuf) -> Option<str> { p.as_path().to_str() }
+@inline pub fn UnixPathBuf.to_string_lossy(p: UnixPathBuf) -> str { p.as_path().to_string_lossy() }
+@inline pub fn UnixPathBuf.is_absolute(p: UnixPathBuf) -> bool { p.as_path().is_absolute() }
+@inline pub fn UnixPathBuf.is_relative(p: UnixPathBuf) -> bool { p.as_path().is_relative() }
+@inline pub fn UnixPathBuf.has_root(p: UnixPathBuf) -> bool { p.as_path().has_root() }
+@inline pub fn UnixPathBuf.is_valid(p: UnixPathBuf) -> bool { p.as_path().is_valid() }
+@inline pub fn UnixPathBuf.parent(p: UnixPathBuf) -> Option<UnixPath> { p.as_path().parent() }
+@inline pub fn UnixPathBuf.ancestors(p: UnixPathBuf) -> UnixAncestors { p.as_path().ancestors() }
+@inline pub fn UnixPathBuf.file_name(p: UnixPathBuf) -> Option<[u8]> { p.as_path().file_name() }
+@inline pub fn UnixPathBuf.file_stem(p: UnixPathBuf) -> Option<[u8]> { p.as_path().file_stem() }
+@inline pub fn UnixPathBuf.extension(p: UnixPathBuf) -> Option<[u8]> { p.as_path().extension() }
+@inline pub fn UnixPathBuf.components(p: UnixPathBuf) -> UnixComponents { p.as_path().components() }
+@inline pub fn UnixPathBuf.starts_with(p: UnixPathBuf, base: UnixPath) -> bool { p.as_path().starts_with(base) }
+@inline pub fn UnixPathBuf.ends_with(p: UnixPathBuf, child: UnixPath) -> bool { p.as_path().ends_with(child) }
+@inline pub fn UnixPathBuf.strip_prefix(p: UnixPathBuf, base: UnixPath) -> UnixPath fails { StripPrefixError } { p.as_path().strip_prefix(base)? }
+@inline pub fn UnixPathBuf.normalize(p: UnixPathBuf) -> UnixPathBuf { p.as_path().normalize() }
+@inline pub fn UnixPathBuf.join(p: UnixPathBuf, other: UnixPath) -> UnixPathBuf { p.as_path().join(other) }
+@inline pub fn UnixPathBuf.join_checked(p: UnixPathBuf, other: UnixPath) -> UnixPathBuf fails { CheckedPathError } { p.as_path().join_checked(other)? }
+@inline pub fn UnixPathBuf.with_file_name(p: UnixPathBuf, name: [u8]) -> UnixPathBuf { p.as_path().with_file_name(name) }
+@inline pub fn UnixPathBuf.with_extension(p: UnixPathBuf, ext: [u8]) -> UnixPathBuf { p.as_path().with_extension(ext) }
+@inline pub fn UnixPathBuf.with_windows_encoding(p: UnixPathBuf) -> WindowsPathBuf { p.as_path().with_windows_encoding() }
+@inline pub fn UnixPathBuf.with_windows_encoding_checked(p: UnixPathBuf) -> WindowsPathBuf fails { CheckedPathError } { p.as_path().with_windows_encoding_checked()? }
+@inline pub fn UnixPathBuf.to_windows(p: UnixPathBuf) -> WindowsPathBuf { p.as_path().to_windows() }
+@inline pub fn UnixPathBuf.absolutize(p: UnixPathBuf, cwd: UnixPath) -> UnixPathBuf fails { PathError } { p.as_path().absolutize(cwd)? }
+@inline pub fn UnixPathBuf.relative_to(p: UnixPathBuf, to: UnixPath) -> UnixPathBuf fails { PathError } { p.as_path().relative_to(to)? }
+
+impl std.Default for UnixPathBuf {
+    fn default() -> Self {
+        UnixPathBuf.new()
+    }
+}
+
+impl std.Eq for UnixPathBuf {
+    fn eq(a: Self, b: Self) -> bool {
+        a.as_path() == b.as_path()
+    }
+}
+
+impl std.Ord for UnixPathBuf {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.as_path(), b.as_path())
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Hash for UnixPathBuf {
+    fn hash(p: Self) -> u64 {
+        unix_hash_bytes(p.inner.view_of())
+    }
+}
+
+impl std.Show for UnixPathBuf {
+    fn show(p: Self, mut s: str) {
+        s.push(p.to_string_lossy())
+    }
+}

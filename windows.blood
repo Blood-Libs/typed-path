@@ -1,0 +1,2258 @@
+/// Pure Windows path types (`WindowsPath`, `WindowsPathBuf`, `WindowsPrefix`,
+/// `WindowsPrefixComponent`, `WindowsComponent`, `WindowsComponents`,
+/// `WindowsAncestors`) with 100% `typed-path 0.13.0` parity (including all 6
+/// prefix kinds, verbatim `\\?\` non-normalization rules, mixed `/` & `\`
+/// separators, SIMD validation, and `@budget(max_heap_allocs: 0)` hot paths).
+namespace typed_path
+
+// Inline stack depth for zero-allocation lexical normalization (depths > 128 spill to Vec).
+priv const WIN_NORM_INLINE_CAP: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// WindowsPrefix & WindowsPrefixComponent
+// ---------------------------------------------------------------------------
+
+/// Parsed Windows path prefix kind (mirrors `typed_path::WindowsPrefix`).
+@derive(Copy)
+pub enum WindowsPrefix {
+    /// Verbatim prefix, e.g. `\\?\pictures`.
+    Verbatim([u8]),
+    /// Verbatim UNC prefix, e.g. `\\?\UNC\server\share`.
+    VerbatimUNC { server: [u8], share: [u8] },
+    /// Verbatim disk prefix, e.g. `\\?\C:` (drive letter uppercased).
+    VerbatimDisk(u8),
+    /// Device namespace prefix, e.g. `\\.\COM42`.
+    DeviceNS([u8]),
+    /// Standard UNC prefix, e.g. `\\server\share`.
+    UNC { server: [u8], share: [u8] },
+    /// Drive disk prefix, e.g. `C:` (drive letter uppercased).
+    Disk(u8),
+}
+
+/// Full canonical byte length of `p` (mirrors `WindowsPrefix::len`).
+@inline
+pub fn WindowsPrefix.len(p: WindowsPrefix) -> u64 {
+    match p {
+        .Verbatim(x) => 4u64 + x.len(),
+        .VerbatimUNC { server, share } => 8u64 + server.len() + if share.len() > 0u64 { 1u64 + share.len() } else { 0u64 },
+        .VerbatimDisk(_) => 6u64,
+        .DeviceNS(x) => 4u64 + x.len(),
+        .UNC { server, share } => 2u64 + server.len() + if share.len() > 0u64 { 1u64 + share.len() } else { 0u64 },
+        .Disk(_) => 2u64,
+    }
+}
+
+/// Returns `true` if `p` is `Verbatim`, `VerbatimUNC`, or `VerbatimDisk`.
+@inline
+pub fn WindowsPrefix.is_verbatim(p: WindowsPrefix) -> bool {
+    match p {
+        .Verbatim(_) | .VerbatimUNC { .. } | .VerbatimDisk(_) => true,
+        _ => false,
+    }
+}
+
+/// Parse a byte slice containing solely a [[WindowsPrefix]].
+pub fn WindowsPrefix.parse(path: [u8]) -> WindowsPrefix fails { ParseError } {
+    WindowsPrefixComponent.parse(path)?.kind()
+}
+
+@inline
+priv fn win_prefix_rank(p: WindowsPrefix) -> u64 {
+    match p {
+        .Verbatim(_) => 0u64,
+        .VerbatimUNC { .. } => 1u64,
+        .VerbatimDisk(_) => 2u64,
+        .DeviceNS(_) => 3u64,
+        .UNC { .. } => 4u64,
+        .Disk(_) => 5u64,
+    }
+}
+
+impl std.Eq for WindowsPrefix {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Verbatim(xa) => match b {
+                .Verbatim(xb) => std.bytes.eq(xa, xb),
+                _ => false,
+            },
+            .VerbatimUNC { server: sa, share: ha } => match b {
+                .VerbatimUNC { server: sb, share: hb } => std.bytes.eq(sa, sb) && std.bytes.eq(ha, hb),
+                _ => false,
+            },
+            .VerbatimDisk(da) => match b {
+                .VerbatimDisk(db) => da == db,
+                _ => false,
+            },
+            .DeviceNS(xa) => match b {
+                .DeviceNS(xb) => std.bytes.eq(xa, xb),
+                _ => false,
+            },
+            .UNC { server: sa, share: ha } => match b {
+                .UNC { server: sb, share: hb } => std.bytes.eq(sa, sb) && std.bytes.eq(ha, hb),
+                _ => false,
+            },
+            .Disk(da) => match b {
+                .Disk(db) => da == db,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl std.Ord for WindowsPrefix {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ra: u64 = win_prefix_rank(a)
+        let rb: u64 = win_prefix_rank(b)
+        if ra < rb { return .Less }
+        if ra > rb { return .Greater }
+        match a {
+            .Verbatim(xa) => match b { .Verbatim(xb) => std.bytes.cmp(xa, xb), _ => .Equal },
+            .VerbatimUNC { server: sa, share: ha } => match b {
+                .VerbatimUNC { server: sb, share: hb } => {
+                    let o1: Ordering = std.bytes.cmp(sa, sb)
+                    if !(o1 is .Equal) { o1 } else { std.bytes.cmp(ha, hb) }
+                },
+                _ => .Equal,
+            },
+            .VerbatimDisk(da) => match b {
+                .VerbatimDisk(db) => if da < db { .Less } else if da > db { .Greater } else { .Equal },
+                _ => .Equal,
+            },
+            .DeviceNS(xa) => match b { .DeviceNS(xb) => std.bytes.cmp(xa, xb), _ => .Equal },
+            .UNC { server: sa, share: ha } => match b {
+                .UNC { server: sb, share: hb } => {
+                    let o1: Ordering = std.bytes.cmp(sa, sb)
+                    if !(o1 is .Equal) { o1 } else { std.bytes.cmp(ha, hb) }
+                },
+                _ => .Equal,
+            },
+            .Disk(da) => match b {
+                .Disk(db) => if da < db { .Less } else if da > db { .Greater } else { .Equal },
+                _ => .Equal,
+            },
+        }
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+/// Raw slice + parsed [[WindowsPrefix]] (mirrors `typed_path::WindowsPrefixComponent`).
+/// Equality and ordering compare the parsed [[WindowsPrefix]] (so `c:` == `C:`).
+@derive(Copy)
+pub struct WindowsPrefixComponent {
+    priv raw: [u8],
+    priv parsed: WindowsPrefix,
+}
+
+/// Parsed [[WindowsPrefix]] variant.
+@inline
+pub fn WindowsPrefixComponent.kind(p: WindowsPrefixComponent) -> WindowsPrefix {
+    p.parsed
+}
+
+/// Byte length of the raw matched prefix slice.
+@inline
+pub fn WindowsPrefixComponent.len(p: WindowsPrefixComponent) -> u64 {
+    p.raw.len()
+}
+
+/// Raw unparsed byte slice of the prefix (e.g. `c:` keeps lowercase `'c'`).
+@inline
+pub fn WindowsPrefixComponent.as_bytes(p: WindowsPrefixComponent) -> [u8] {
+    p.raw
+}
+
+/// Parse a byte slice containing solely a [[WindowsPrefixComponent]].
+pub fn WindowsPrefixComponent.parse(path: [u8]) -> WindowsPrefixComponent fails { ParseError } {
+    let pref: WindowsPrefixComponent = match parse_windows_prefix_component(path) {
+        .Some(p) => p,
+        .None => fail ParseError.NotAPrefix,
+    }
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let _ = comps.next_span()
+    if comps.next_span() is .Some(_) {
+        fail ParseError.MoreThanOneComponent
+    }
+    pref
+}
+
+impl std.Eq for WindowsPrefixComponent {
+    fn eq(a: Self, b: Self) -> bool {
+        a.parsed == b.parsed
+    }
+}
+
+impl std.Ord for WindowsPrefixComponent {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.parsed, b.parsed)
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// WindowsComponent
+// ---------------------------------------------------------------------------
+
+/// A single component of a Windows path, zero-copy borrowing the underlying byte slice
+/// (mirrors `typed_path::WindowsComponent`).
+@derive(Copy)
+pub enum WindowsComponent {
+    /// A Windows path prefix (`C:`, `\\server\share`, `\\?\C:`, `\\.\COM1`, etc.).
+    Prefix(WindowsPrefixComponent),
+    /// The root directory separator (`\`).
+    RootDir,
+    /// Current directory (`.`).
+    CurDir,
+    /// Parent directory (`..`).
+    ParentDir,
+    /// A normal path segment.
+    Normal([u8]),
+}
+
+@inline pub fn WindowsComponent.root() -> WindowsComponent { .RootDir }
+@inline pub fn WindowsComponent.parent() -> WindowsComponent { .ParentDir }
+@inline pub fn WindowsComponent.current() -> WindowsComponent { .CurDir }
+
+/// Parse a byte slice containing exactly one [[WindowsComponent]].
+pub fn WindowsComponent.parse(path: [u8]) -> WindowsComponent fails { ParseError } {
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let first: WinCompSpan = match comps.next_span() {
+        .Some(sp) => sp,
+        .None => fail ParseError.Empty,
+    }
+    if comps.next_span() is .Some(_) {
+        fail ParseError.MoreThanOneComponent
+    }
+    if first.kind == 0u8 {
+        match parse_windows_prefix_component(path) {
+            .Some(p) => .Prefix(p),
+            .None => fail ParseError.Empty,
+        }
+    } else if first.kind == 1u8 {
+        .RootDir
+    } else if first.kind == 2u8 {
+        .CurDir
+    } else if first.kind == 3u8 {
+        .ParentDir
+    } else {
+        .Normal(path[first.start..first.end])
+    }
+}
+
+/// Extract the underlying byte slice of `c`.
+@inline
+pub fn WindowsComponent.as_bytes(c: WindowsComponent) -> [u8] {
+    match c {
+        .Prefix(p) => p.raw,
+        .RootDir => b"\\",
+        .CurDir => b".",
+        .ParentDir => b"..",
+        .Normal(seg) => seg,
+    }
+}
+
+/// Wrap `c`'s bytes as a [[WindowsPath]].
+@inline
+pub fn WindowsComponent.as_path(c: WindowsComponent) -> WindowsPath {
+    WindowsPath.new(c.as_bytes())
+}
+
+@inline pub fn WindowsComponent.len(c: WindowsComponent) -> u64 { c.as_bytes().len() }
+@inline pub fn WindowsComponent.is_empty(c: WindowsComponent) -> bool { c.len() == 0u64 }
+@inline pub fn WindowsComponent.is_prefix(c: WindowsComponent) -> bool { c is .Prefix(_) }
+@inline pub fn WindowsComponent.is_normal(c: WindowsComponent) -> bool { c is .Normal(_) }
+@inline pub fn WindowsComponent.is_parent(c: WindowsComponent) -> bool { c is .ParentDir }
+@inline pub fn WindowsComponent.is_current(c: WindowsComponent) -> bool { c is .CurDir }
+
+/// Extract [[WindowsPrefixComponent]] if `c` is `.Prefix(_)`.
+@inline
+pub fn WindowsComponent.prefix(c: WindowsComponent) -> Option<WindowsPrefixComponent> {
+    match c {
+        .Prefix(p) => .Some(p),
+        _ => .None,
+    }
+}
+
+/// Extract [[WindowsPrefix]] kind if `c` is `.Prefix(_)`.
+@inline
+pub fn WindowsComponent.prefix_kind(c: WindowsComponent) -> Option<WindowsPrefix> {
+    match c {
+        .Prefix(p) => .Some(p.parsed),
+        _ => .None,
+    }
+}
+
+/// Exact `typed-path 0.13.0` `WindowsComponent::is_root`:
+/// `true` for `RootDir` OR any non-`Disk` prefix (`UNC`, `Verbatim*`, `DeviceNS`).
+@inline
+pub fn WindowsComponent.is_root(c: WindowsComponent) -> bool {
+    match c {
+        .RootDir => true,
+        .Prefix(p) => !(p.parsed is .Disk(_)),
+        _ => false,
+    }
+}
+
+/// Exact `typed-path 0.13.0` `WindowsComponent::is_valid`:
+/// `false` only for `Normal` containing disallowed Windows bytes (`\ / : ? * " > < | \0`).
+@inline
+pub fn WindowsComponent.is_valid(c: WindowsComponent) -> bool {
+    match c {
+        .Prefix(_) | .RootDir | .CurDir | .ParentDir => true,
+        .Normal(seg) => !has_windows_disallowed_simd(seg),
+    }
+}
+
+/// Strict Windows component check: additionally rejects reserved DOS device names
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`COM9`, `LPT0`..`LPT9`, with or without extension).
+@inline
+pub fn WindowsComponent.is_valid_strict(c: WindowsComponent) -> bool {
+    match c {
+        .Prefix(_) | .RootDir | .CurDir | .ParentDir => true,
+        .Normal(seg) => !has_windows_disallowed_simd(seg) && !is_reserved_windows_device_name(seg),
+    }
+}
+
+@inline
+priv fn win_comp_rank(c: WindowsComponent) -> u64 {
+    match c {
+        .Prefix(_) => 0u64,
+        .RootDir => 1u64,
+        .CurDir => 2u64,
+        .ParentDir => 3u64,
+        .Normal(_) => 4u64,
+    }
+}
+
+impl std.Eq for WindowsComponent {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Prefix(pa) => match b { .Prefix(pb) => pa == pb, _ => false },
+            .RootDir => b is .RootDir,
+            .CurDir => b is .CurDir,
+            .ParentDir => b is .ParentDir,
+            .Normal(sa) => match b { .Normal(sb) => std.bytes.eq(sa, sb), _ => false },
+        }
+    }
+}
+
+impl std.Ord for WindowsComponent {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ra: u64 = win_comp_rank(a)
+        let rb: u64 = win_comp_rank(b)
+        if ra < rb { return .Less }
+        if ra > rb { return .Greater }
+        match a {
+            .Prefix(pa) => match b { .Prefix(pb) => std.Ord.cmp(pa, pb), _ => .Equal },
+            .Normal(sa) => match b { .Normal(sb) => std.bytes.cmp(sa, sb), _ => .Equal },
+            _ => .Equal,
+        }
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Exact `typed-path 0.13.0` Windows Prefix & Component Scanner Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn win_is_sep(b: u8, normalize: bool) -> bool {
+    b == WINDOWS_SEPARATOR || (normalize && b == WINDOWS_ALT_SEPARATOR)
+}
+
+@inline(always)
+priv fn win_is_exact_verbatim_lead(input: [u8]) -> bool {
+    input.len() >= 4u64
+        && input[0u64] == WINDOWS_SEPARATOR
+        && input[1u64] == WINDOWS_SEPARATOR
+        && input[2u64] == 0x3Fu8 // '?'
+        && input[3u64] == WINDOWS_SEPARATOR
+}
+
+@inline(always)
+priv fn win_has_verbatim_lead(input: [u8]) -> bool {
+    input.len() >= 4u64
+        && win_is_sep(input[0u64], true)
+        && win_is_sep(input[1u64], true)
+        && input[2u64] == 0x3Fu8 // '?'
+        && win_is_sep(input[3u64], true)
+}
+
+@inline(always)
+priv fn win_find_sep(data: [u8], from: u64, end: u64, normalize: bool) -> u64 {
+    if normalize {
+        find_any2_simd(data[0u64..end], from, WINDOWS_SEPARATOR, WINDOWS_ALT_SEPARATOR)
+    } else {
+        find_byte_simd(data[0u64..end], from, WINDOWS_SEPARATOR)
+    }
+}
+
+@inline(always)
+priv fn win_rfind_sep(data: [u8], start: u64, end: u64, normalize: bool) -> Option<u64> {
+    if normalize {
+        rfind_any2_simd(data, start, end, WINDOWS_SEPARATOR, WINDOWS_ALT_SEPARATOR)
+    } else {
+        rfind_byte_simd(data, start, end, WINDOWS_SEPARATOR)
+    }
+}
+
+/// Pure-offset representation of a parsed Windows prefix (zero slices -> zero view conflicts).
+@derive(Copy, Eq)
+priv struct WinPrefixSpan {
+    kind: u8,      // 0=None, 1=Verbatim, 2=VerbatimUNC, 3=VerbatimDisk, 4=DeviceNS, 5=UNC, 6=Disk
+    raw_end: u64,
+    p1_start: u64,
+    p1_end: u64,
+    p2_start: u64,
+    p2_end: u64,
+    drive: u8,
+}
+
+@inline
+priv fn win_prefix_span_none() -> WinPrefixSpan {
+    WinPrefixSpan { kind: 0u8, raw_end: 0u64, p1_start: 0u64, p1_end: 0u64, p2_start: 0u64, p2_end: 0u64, drive: 0u8 }
+}
+
+/// Materialize a [[WindowsPrefixComponent]] borrowing solely from `src` (zero copies).
+@inline
+priv fn win_prefix_span_to_comp(src: [u8], sp: WinPrefixSpan) -> Option<WindowsPrefixComponent> {
+    if sp.kind == 0u8 {
+        return .None
+    }
+    let raw: [u8] = src[0u64..sp.raw_end]
+    let parsed: WindowsPrefix = if sp.kind == 1u8 {
+        .Verbatim(src[sp.p1_start..sp.p1_end])
+    } else if sp.kind == 2u8 {
+        .VerbatimUNC { server: src[sp.p1_start..sp.p1_end], share: src[sp.p2_start..sp.p2_end] }
+    } else if sp.kind == 3u8 {
+        .VerbatimDisk(sp.drive)
+    } else if sp.kind == 4u8 {
+        .DeviceNS(src[sp.p1_start..sp.p1_end])
+    } else if sp.kind == 5u8 {
+        .UNC { server: src[sp.p1_start..sp.p1_end], share: src[sp.p2_start..sp.p2_end] }
+    } else {
+        .Disk(sp.drive)
+    }
+    .Some(WindowsPrefixComponent { raw, parsed })
+}
+
+/// Parse a leading Windows prefix into pure offsets matching `typed-path 0.13.0` 100% identically
+/// (exact priority order: VerbatimUNC -> VerbatimDisk -> Verbatim -> DeviceNS -> UNC -> Disk).
+priv fn parse_win_prefix_span(input: [u8]) -> WinPrefixSpan {
+    let n: u64 = input.len()
+    if n < 2u64 {
+        return win_prefix_span_none()
+    }
+
+    // 1..3: Verbatim prefixes (`\\?\...`, or any sep-sep-?-sep combination)
+    if win_has_verbatim_lead(input) {
+        let norm: bool = !win_is_exact_verbatim_lead(input)
+
+        // 1. VerbatimUNC: `\\?\UNC\server[\share]`
+        if n >= 8u64
+            && input[4u64] == 0x55u8 // 'U'
+            && input[5u64] == 0x4Eu8 // 'N'
+            && input[6u64] == 0x43u8 // 'C'
+            && win_is_sep(input[7u64], norm)
+        {
+            let srv_start: u64 = 8u64
+            let srv_end: u64 = win_find_sep(input, srv_start, n, norm)
+            if srv_end > srv_start {
+                let pos: u64 = srv_end
+                let share_start: u64 = pos
+                let share_end: u64 = pos
+                if pos < n && win_is_sep(input[pos], norm) {
+                    pos += 1u64
+                    let sh_end: u64 = win_find_sep(input, pos, n, norm)
+                    if sh_end > pos {
+                        share_start = pos
+                        share_end = sh_end
+                        pos = sh_end
+                    }
+                }
+                return WinPrefixSpan {
+                    kind: 2u8,
+                    raw_end: pos,
+                    p1_start: srv_start,
+                    p1_end: srv_end,
+                    p2_start: share_start,
+                    p2_end: share_end,
+                    drive: 0u8,
+                }
+            }
+        }
+
+        // 2. VerbatimDisk: `\\?\X:`
+        if n >= 6u64 && is_drive_letter_byte(input[4u64]) && input[5u64] == 0x3Au8 {
+            return WinPrefixSpan {
+                kind: 3u8,
+                raw_end: 6u64,
+                p1_start: 0u64,
+                p1_end: 0u64,
+                p2_start: 0u64,
+                p2_end: 0u64,
+                drive: to_ascii_upper_byte(input[4u64]),
+            }
+        }
+
+        // 3. Verbatim: `\\?\<name>` OR blank verbatim `\\?\\...` (peek separator)
+        if n > 4u64 {
+            let v_end: u64 = win_find_sep(input, 4u64, n, norm)
+            if v_end > 4u64 {
+                return WinPrefixSpan {
+                    kind: 1u8,
+                    raw_end: v_end,
+                    p1_start: 4u64,
+                    p1_end: v_end,
+                    p2_start: 0u64,
+                    p2_end: 0u64,
+                    drive: 0u8,
+                }
+            }
+            if win_is_sep(input[4u64], norm) {
+                return WinPrefixSpan {
+                    kind: 1u8,
+                    raw_end: 4u64,
+                    p1_start: 4u64,
+                    p1_end: 4u64,
+                    p2_start: 0u64,
+                    p2_end: 0u64,
+                    drive: 0u8,
+                }
+            }
+        }
+    }
+
+    // 4. DeviceNS: `\\.\<device>`
+    if n > 4u64
+        && win_is_sep(input[0u64], true)
+        && win_is_sep(input[1u64], true)
+        && input[2u64] == 0x2Eu8 // '.'
+        && win_is_sep(input[3u64], true)
+    {
+        let dev_end: u64 = win_find_sep(input, 4u64, n, true)
+        if dev_end > 4u64 {
+            return WinPrefixSpan {
+                kind: 4u8,
+                raw_end: dev_end,
+                p1_start: 4u64,
+                p1_end: dev_end,
+                p2_start: 0u64,
+                p2_end: 0u64,
+                drive: 0u8,
+            }
+        }
+    }
+
+    // 5. UNC: `\\server[\share]`
+    if n > 2u64 && win_is_sep(input[0u64], true) && win_is_sep(input[1u64], true) {
+        let srv_end: u64 = win_find_sep(input, 2u64, n, true)
+        if srv_end > 2u64 {
+            let pos: u64 = srv_end
+            let share_start: u64 = pos
+            let share_end: u64 = pos
+            if pos < n && win_is_sep(input[pos], true) {
+                pos += 1u64
+                let sh_end: u64 = win_find_sep(input, pos, n, true)
+                if sh_end > pos {
+                    share_start = pos
+                    share_end = sh_end
+                    pos = sh_end
+                }
+            }
+            return WinPrefixSpan {
+                kind: 5u8,
+                raw_end: pos,
+                p1_start: 2u64,
+                p1_end: srv_end,
+                p2_start: share_start,
+                p2_end: share_end,
+                drive: 0u8,
+            }
+        }
+    }
+
+    // 6. Disk: `C:`
+    if is_drive_letter_byte(input[0u64]) && input[1u64] == 0x3Au8 {
+        return WinPrefixSpan {
+            kind: 6u8,
+            raw_end: 2u64,
+            p1_start: 0u64,
+            p1_end: 0u64,
+            p2_start: 0u64,
+            p2_end: 0u64,
+            drive: to_ascii_upper_byte(input[0u64]),
+        }
+    }
+
+    win_prefix_span_none()
+}
+
+/// Parse a leading [[WindowsPrefixComponent]] matching `typed-path 0.13.0` 100% identically.
+@inline
+pub fn parse_windows_prefix_component(input: [u8]) -> Option<WindowsPrefixComponent> {
+    win_prefix_span_to_comp(input, parse_win_prefix_span(input))
+}
+
+/// Move front cursor past separators (and `.` when `normalize == true`).
+@inline
+pub fn win_move_front(src: [u8], pos0: u64, end: u64, normalize: bool) -> u64 {
+    let pos: u64 = pos0
+    if normalize {
+        while pos < end {
+            let b: u8 = src[pos]
+            if win_is_sep(b, true) {
+                pos += 1u64
+            } else if b == 0x2Eu8 && (pos + 1u64 == end || win_is_sep(src[pos + 1u64], true)) {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+    } else {
+        while pos < end && src[pos] == WINDOWS_SEPARATOR {
+            pos += 1u64
+        }
+    }
+    pos
+}
+
+/// Move back cursor past trailing separators (and `\.` / `.` when `normalize == true`).
+@inline
+pub fn win_move_back(src: [u8], start: u64, end0: u64, normalize: bool) -> u64 {
+    let end: u64 = end0
+    while end > start {
+        while end > start && win_is_sep(src[end - 1u64], normalize) {
+            end -= 1u64
+        }
+        if !normalize {
+            break
+        }
+        if end > start && src[end - 1u64] == 0x2Eu8 {
+            let before_dot: u64 = end - 1u64
+            if before_dot == start || win_is_sep(src[before_dot - 1u64], true) {
+                end = before_dot
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    end
+}
+
+// ---------------------------------------------------------------------------
+// Internal Span Representation for Windows Components
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct WinCompSpan {
+    pub kind: u8, // 0=Prefix, 1=RootDir, 2=CurDir, 3=ParentDir, 4=Normal
+    pub start: u64,
+    pub end: u64,
+}
+
+// ---------------------------------------------------------------------------
+// WindowsComponents (Bidirectional Zero-Alloc Iterator)
+// ---------------------------------------------------------------------------
+
+/// Bidirectional zero-allocation iterator over [[WindowsComponent]]s
+/// (mirrors `typed_path::WindowsComponents`). Fits in 48 bytes (single cache line).
+@derive(Copy)
+pub struct WindowsComponents {
+    priv src: [u8],
+    priv start: u64,
+    priv end: u64,
+    priv prefix_raw_end: u64,
+    priv prefix_kind_tag: u8, // 0=None, 1=Verbatim, 2=VerbatimUNC, 3=VerbatimDisk, 4=DeviceNS, 5=UNC, 6=Disk
+    priv at_beginning: bool,
+    priv normalize: bool,
+    priv unc_has_share: bool,
+}
+
+/// Construct a new [[WindowsComponents]] iterator over `path`.
+@inline
+pub fn WindowsComponents.new(path: [u8]) -> WindowsComponents {
+    let normalize: bool = !win_is_exact_verbatim_lead(path)
+    let ps: WinPrefixSpan = parse_win_prefix_span(path)
+    WindowsComponents {
+        src: path,
+        start: 0u64,
+        end: path.len(),
+        prefix_raw_end: ps.raw_end,
+        prefix_kind_tag: ps.kind,
+        at_beginning: true,
+        normalize,
+        unc_has_share: ps.p2_end > ps.p2_start,
+    }
+}
+
+/// Unconsumed byte slice remaining for iteration.
+@inline
+pub fn WindowsComponents.as_bytes(c: WindowsComponents) -> [u8] {
+    c.src[c.start..c.end]
+}
+
+/// Byte start offset of the unconsumed portion within the source buffer.
+@inline
+pub fn WindowsComponents.remaining_start(c: WindowsComponents) -> u64 {
+    c.start
+}
+
+/// Byte end offset of the unconsumed portion within the source buffer.
+@inline
+pub fn WindowsComponents.remaining_end(c: WindowsComponents) -> u64 {
+    c.end
+}
+
+/// Unconsumed portion as a [[WindowsPath]].
+@inline
+pub fn WindowsComponents.as_path(c: WindowsComponents) -> WindowsPath {
+    WindowsPath.new(c.src[c.start..c.end])
+}
+
+/// Advance from the front, returning kind and byte span inside `c.src`.
+@inline
+pub fn WindowsComponents.next_span(mut c: WindowsComponents) -> Option<WinCompSpan> {
+    if c.prefix_kind_tag != 0u8 {
+        let plen: u64 = c.prefix_raw_end
+        let s: u64 = c.start
+        c.prefix_kind_tag = 0u8
+        c.prefix_raw_end = 0u64
+        c.unc_has_share = false
+        c.start = s + plen
+        // Note: `at_beginning` remains `true` right after a prefix!
+        return .Some(WinCompSpan { kind: 0u8, start: s, end: s + plen })
+    }
+    let s: u64 = c.start
+    let e: u64 = c.end
+    if s >= e {
+        return .None
+    }
+    let norm: bool = c.normalize
+    let b0: u8 = c.src[s]
+    if c.at_beginning {
+        c.at_beginning = false
+        if win_is_sep(b0, norm) {
+            c.start = win_move_front(c.src, s + 1u64, e, norm)
+            return .Some(WinCompSpan { kind: 1u8, start: s, end: s + 1u64 })
+        }
+        if b0 == 0x2Eu8 {
+            if s + 1u64 == e || win_is_sep(c.src[s + 1u64], norm) {
+                c.start = win_move_front(c.src, s + 1u64, e, norm)
+                return .Some(WinCompSpan { kind: 2u8, start: s, end: s + 1u64 })
+            }
+            if s + 2u64 <= e && c.src[s + 1u64] == 0x2Eu8 && (s + 2u64 == e || win_is_sep(c.src[s + 2u64], norm)) {
+                c.start = win_move_front(c.src, s + 2u64, e, norm)
+                return .Some(WinCompSpan { kind: 3u8, start: s, end: s + 2u64 })
+            }
+        }
+        let sep_pos: u64 = win_find_sep(c.src, s, e, norm)
+        c.start = win_move_front(c.src, sep_pos, e, norm)
+        return .Some(WinCompSpan { kind: 4u8, start: s, end: sep_pos })
+    }
+
+    if win_is_sep(b0, norm) {
+        return .None
+    }
+    if b0 == 0x2Eu8 {
+        if s + 2u64 <= e && c.src[s + 1u64] == 0x2Eu8 && (s + 2u64 == e || win_is_sep(c.src[s + 2u64], norm)) {
+            c.start = win_move_front(c.src, s + 2u64, e, norm)
+            return .Some(WinCompSpan { kind: 3u8, start: s, end: s + 2u64 })
+        }
+        if !norm && (s + 1u64 == e || win_is_sep(c.src[s + 1u64], false)) {
+            c.start = win_move_front(c.src, s + 1u64, e, false)
+            return .Some(WinCompSpan { kind: 2u8, start: s, end: s + 1u64 })
+        }
+    }
+    let sep_pos: u64 = win_find_sep(c.src, s, e, norm)
+    c.start = win_move_front(c.src, sep_pos, e, norm)
+    .Some(WinCompSpan { kind: 4u8, start: s, end: sep_pos })
+}
+
+/// Advance from the back, returning kind and byte span inside `c.src`.
+@inline
+pub fn WindowsComponents.next_back_span(mut c: WindowsComponents) -> Option<WinCompSpan> {
+    let plen: u64 = if c.prefix_kind_tag != 0u8 { c.prefix_raw_end } else { 0u64 }
+    let body_start: u64 = c.start + plen
+    let orig_e: u64 = c.end
+    if body_start < orig_e {
+        let norm: bool = c.normalize
+        let trimmed: u64 = win_move_back(c.src, body_start, orig_e, norm)
+        if trimmed == body_start {
+            if !c.at_beginning {
+                return .None
+            }
+            let b0: u8 = c.src[body_start]
+            if win_is_sep(b0, norm) {
+                c.end = body_start
+                return .Some(WinCompSpan { kind: 1u8, start: body_start, end: body_start + 1u64 })
+            }
+            if b0 == 0x2Eu8 && (body_start + 1u64 == orig_e || win_is_sep(c.src[body_start + 1u64], norm)) {
+                c.end = body_start
+                return .Some(WinCompSpan { kind: 2u8, start: body_start, end: body_start + 1u64 })
+            }
+            return .None
+        }
+        let last_sep: Option<u64> = win_rfind_sep(c.src, body_start, trimmed, norm)
+        let seg_start: u64 = match last_sep {
+            .Some(idx) => idx + 1u64,
+            .None => body_start,
+        }
+        let prefix_end: u64 = seg_start
+        let seg_len: u64 = trimmed - seg_start
+        let kind: u8 = if seg_len == 2u64 && c.src[seg_start] == 0x2Eu8 && c.src[seg_start + 1u64] == 0x2Eu8 {
+            3u8
+        } else if !norm && seg_len == 1u64 && c.src[seg_start] == 0x2Eu8 {
+            2u8
+        } else {
+            4u8
+        }
+        let new_end: u64 = win_move_back(c.src, body_start, prefix_end, norm)
+        let starts_root_or_cur: bool = c.at_beginning && prefix_end > body_start && (
+            win_is_sep(c.src[body_start], norm)
+            || (c.src[body_start] == 0x2Eu8 && (body_start + 1u64 == prefix_end || win_is_sep(c.src[body_start + 1u64], norm)))
+        )
+        if starts_root_or_cur && new_end == body_start {
+            c.end = body_start + 1u64
+        } else {
+            c.end = new_end
+        }
+        return .Some(WinCompSpan { kind, start: seg_start, end: trimmed })
+    }
+    if c.prefix_kind_tag != 0u8 {
+        let s: u64 = c.start
+        c.prefix_kind_tag = 0u8
+        c.prefix_raw_end = 0u64
+        c.unc_has_share = false
+        c.start = s + plen
+        return .Some(WinCompSpan { kind: 0u8, start: s, end: s + plen })
+    }
+    .None
+}
+
+/// Materialize a [[WindowsComponent]] from a [[WinCompSpan]] borrowing directly from `src`.
+@inline
+pub fn windows_component_from_span(src: [u8], sp: WinCompSpan) -> Option<WindowsComponent> {
+    if sp.kind == 0u8 {
+        match parse_windows_prefix_component(src[sp.start..src.len()]) {
+            .Some(p) => .Some(.Prefix(p)),
+            .None => .None,
+        }
+    } else if sp.kind == 1u8 {
+        .Some(.RootDir)
+    } else if sp.kind == 2u8 {
+        .Some(.CurDir)
+    } else if sp.kind == 3u8 {
+        .Some(.ParentDir)
+    } else {
+        .Some(.Normal(src[sp.start..sp.end]))
+    }
+}
+
+/// Yield the next [[WindowsComponent]] from the front.
+@inline
+pub fn WindowsComponents.next(mut c: WindowsComponents) -> Option<WindowsComponent> {
+    match c.next_span() {
+        .None => .None,
+        .Some(sp) => windows_component_from_span(c.src, sp),
+    }
+}
+
+/// Yield the next [[WindowsComponent]] from the back.
+@inline
+pub fn WindowsComponents.next_back(mut c: WindowsComponents) -> Option<WindowsComponent> {
+    match c.next_back_span() {
+        .None => .None,
+        .Some(sp) => windows_component_from_span(c.src, sp),
+    }
+}
+
+/// Returns the prefix component if present at the front of `c`.
+@inline
+pub fn WindowsComponents.prefix(c: WindowsComponents) -> Option<WindowsPrefixComponent> {
+    if c.prefix_kind_tag == 0u8 {
+        return .None
+    }
+    parse_windows_prefix_component(c.src[c.start..c.src.len()])
+}
+
+/// Byte length of the leading prefix, or `0`.
+@inline
+pub fn WindowsComponents.prefix_len(c: WindowsComponents) -> u64 {
+    if c.prefix_kind_tag != 0u8 { c.prefix_raw_end } else { 0u64 }
+}
+
+/// Returns `true` if `c` starts with a Windows prefix.
+@inline
+pub fn WindowsComponents.has_prefix(c: WindowsComponents) -> bool {
+    c.prefix_kind_tag != 0u8
+}
+
+/// Returns the parsed [[WindowsPrefix]] kind if present.
+@inline
+pub fn WindowsComponents.prefix_kind(c: WindowsComponents) -> Option<WindowsPrefix> {
+    match c.prefix() {
+        .Some(p) => .Some(p.parsed),
+        .None => .None,
+    }
+}
+
+/// Exact `typed-path 0.13.0` `WindowsComponents::is_absolute`:
+/// - `UNC` or `VerbatimUNC` is absolute iff `share` is non-empty (`\\server\share` -> true, `\\server` -> false).
+/// - Any other prefix (`Disk`, `VerbatimDisk`, `Verbatim`, `DeviceNS`) is absolute iff immediately followed by `RootDir`.
+/// - Paths without a prefix (`\foo`) are NOT absolute.
+@inline
+pub fn WindowsComponents.is_absolute(c: WindowsComponents) -> bool {
+    let k: u8 = c.prefix_kind_tag
+    if k == 0u8 {
+        return false
+    }
+    if k == 2u8 || k == 5u8 {
+        return c.unc_has_share
+    }
+    let it: WindowsComponents = c
+    let _ = it.next_span()
+    match it.next_span() {
+        .Some(sp) => sp.kind == 1u8,
+        .None => false,
+    }
+}
+
+/// Exact `typed-path 0.13.0` `WindowsComponents::has_root`:
+/// - Starts with `RootDir` -> `true`
+/// - `Disk` or `VerbatimDisk` -> `true` iff followed by `RootDir`
+/// - Any other prefix (`UNC`, `VerbatimUNC`, `Verbatim`, `DeviceNS`) -> `true`
+@inline
+pub fn WindowsComponents.has_root(c: WindowsComponents) -> bool {
+    let k: u8 = c.prefix_kind_tag
+    if k == 0u8 {
+        let it: WindowsComponents = c
+        return match it.next_span() {
+            .Some(sp) => sp.kind == 1u8,
+            .None => false,
+        }
+    }
+    if k == 3u8 || k == 6u8 {
+        let it: WindowsComponents = c
+        let _ = it.next_span()
+        return match it.next_span() {
+            .Some(sp) => sp.kind == 1u8,
+            .None => false,
+        }
+    }
+    true
+}
+
+/// Exact `typed-path 0.13.0` `WindowsComponents::has_any_verbatim_prefix`
+/// (preserves exact `0.13.0` predicate `Verbatim | UNC | Disk` used by `WindowsEncoding::push`).
+@inline
+pub fn WindowsComponents.has_any_verbatim_prefix(c: WindowsComponents) -> bool {
+    let k: u8 = c.prefix_kind_tag
+    k == 1u8 || k == 5u8 || k == 6u8
+}
+
+/// True semantic verbatim check (`Verbatim | VerbatimUNC | VerbatimDisk`).
+@inline
+pub fn WindowsComponents.is_verbatim_prefix(c: WindowsComponents) -> bool {
+    let k: u8 = c.prefix_kind_tag
+    k == 1u8 || k == 2u8 || k == 3u8
+}
+
+@inline pub fn WindowsComponents.has_verbatim_prefix(c: WindowsComponents) -> bool { c.prefix_kind_tag == 1u8 }
+@inline pub fn WindowsComponents.has_verbatim_unc_prefix(c: WindowsComponents) -> bool { c.prefix_kind_tag == 2u8 }
+@inline pub fn WindowsComponents.has_verbatim_disk_prefix(c: WindowsComponents) -> bool { c.prefix_kind_tag == 3u8 }
+@inline pub fn WindowsComponents.has_device_ns_prefix(c: WindowsComponents) -> bool { c.prefix_kind_tag == 4u8 }
+@inline pub fn WindowsComponents.has_unc_prefix(c: WindowsComponents) -> bool { c.prefix_kind_tag == 5u8 }
+@inline pub fn WindowsComponents.has_disk_prefix(c: WindowsComponents) -> bool { c.prefix_kind_tag == 6u8 }
+
+/// Returns `true` if there is a physical root separator (`\` or `/`) at the start or right after the prefix.
+@inline
+pub fn WindowsComponents.has_physical_root(c: WindowsComponents) -> bool {
+    let it: WindowsComponents = c
+    match it.next_span() {
+        .Some(sp) => {
+            if sp.kind == 1u8 {
+                true
+            } else if sp.kind == 0u8 {
+                match it.next_span() {
+                    .Some(sp2) => sp2.kind == 1u8,
+                    .None => false,
+                }
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Returns `true` if the path has a non-`Disk` prefix that provides an implicit root.
+@inline
+pub fn WindowsComponents.has_implicit_root(c: WindowsComponents) -> bool {
+    let k: u8 = c.prefix_kind_tag
+    k != 0u8 && k != 6u8
+}
+
+/// Returns `true` if the path consists solely of a `Disk` prefix (e.g. `C:`).
+@inline
+priv fn WindowsComponents.is_only_disk(c: WindowsComponents) -> bool {
+    if c.prefix_kind_tag != 6u8 {
+        return false
+    }
+    let it: WindowsComponents = c
+    let _ = it.next_span()
+    it.next_span() is .None
+}
+
+/// Component-wise equality between two [[WindowsComponents]] iterators.
+pub fn WindowsComponents.eq_components(a: WindowsComponents, b: WindowsComponents) -> bool {
+    let ia: WindowsComponents = WindowsComponents.new(a.as_bytes())
+    let ib: WindowsComponents = WindowsComponents.new(b.as_bytes())
+    while true {
+        match ia.next() {
+            .Some(ca) => match ib.next() {
+                .Some(cb) => if ca != cb { return false },
+                .None => return false,
+            },
+            .None => return ib.next() is .None,
+        }
+    }
+    true
+}
+
+/// Component-wise ordering between two [[WindowsComponents]] iterators.
+pub fn WindowsComponents.cmp_components(a: WindowsComponents, b: WindowsComponents) -> Ordering {
+    let ia: WindowsComponents = WindowsComponents.new(a.as_bytes())
+    let ib: WindowsComponents = WindowsComponents.new(b.as_bytes())
+    while true {
+        match ia.next() {
+            .Some(ca) => match ib.next() {
+                .Some(cb) => {
+                    let ord: Ordering = std.Ord.cmp(ca, cb)
+                    if !(ord is .Equal) {
+                        return ord
+                    }
+                },
+                .None => return .Greater,
+            },
+            .None => match ib.next() {
+                .Some(_) => return .Less,
+                .None => return .Equal,
+            },
+        }
+    }
+    .Equal
+}
+
+impl std.Eq for WindowsComponents {
+    fn eq(a: Self, b: Self) -> bool {
+        a.eq_components(b)
+    }
+}
+
+impl std.Ord for WindowsComponents {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        a.cmp_components(b)
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// WindowsAncestors
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over a [[WindowsPath]] and its ancestors.
+@derive(Copy)
+pub struct WindowsAncestors {
+    priv src: [u8],
+    priv end: u64,
+    priv done: bool,
+}
+
+@inline
+pub fn WindowsAncestors.next(mut a: WindowsAncestors) -> Option<WindowsPath> {
+    if a.done {
+        return .None
+    }
+    let cur_end: u64 = a.end
+    let comps: WindowsComponents = WindowsComponents.new(a.src[0u64..cur_end])
+    match comps.next_back() {
+        .Some(comp) => {
+            if !comp.is_root() {
+                a.end = comps.remaining_end()
+            } else {
+                a.done = true
+            }
+        },
+        .None => a.done = true,
+    }
+    .Some(WindowsPath.new(a.src[0u64..cur_end]))
+}
+
+// ---------------------------------------------------------------------------
+// Core Windows Push / Push-Checked / Normalize Primitives
+// ---------------------------------------------------------------------------
+
+/// Internal component record for rebuilding paths inside `windows_push_bytes`.
+@derive(Copy)
+priv struct WinPushComp {
+    kind: u8, // 0=Prefix, 1=RootDir, 2=CurDir, 3=ParentDir, 4=Normal
+    from_cur: bool,
+    is_disk: bool,
+    start: u64,
+    end: u64,
+}
+
+/// Exact `typed-path 0.13.0` `WindowsEncoding::push` implementation.
+pub fn windows_push_bytes(mut cur: std.bytes.Bytes, path: [u8]) {
+    if path.len() == 0u64 {
+        return
+    }
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let cur_view: [u8] = cur.view_of()
+    let cur_comps: WindowsComponents = WindowsComponents.new(cur_view)
+
+    if comps.is_absolute() || comps.has_prefix() {
+        cur.clear()
+        cur.push_bytes(path)
+        return
+    }
+
+    if cur_comps.has_any_verbatim_prefix() {
+        // Exact mirror of `typed-path 0.13.0` lines 140-177 of `windows/non_utf8.rs`:
+        // collect components from `cur`, fold components of `path`, rebuild into `new_path`.
+        // Use stack arrays up to 128 components for zero-alloc reuse, spilling only if deeper.
+        let inline_buf: [WinPushComp; 128] = [WinPushComp { kind: 0u8, from_cur: true, is_disk: false, start: 0u64, end: 0u64 }; 128]
+        let inline_len: u64 = 0u64
+        let overflow: Vec<WinPushComp> = []
+
+        let it_cur: WindowsComponents = cur_comps
+        let cur_is_disk: bool = cur_comps.has_disk_prefix()
+        while it_cur.next_span() is .Some(sp) {
+            let item: WinPushComp = WinPushComp {
+                kind: sp.kind,
+                from_cur: true,
+                is_disk: sp.kind == 0u8 && cur_is_disk,
+                start: sp.start,
+                end: sp.end,
+            }
+            if overflow.len() == 0u64 && inline_len < WIN_NORM_INLINE_CAP {
+                inline_buf[inline_len] = item
+                inline_len += 1u64
+            } else {
+                overflow.push(item)
+            }
+        }
+
+        let it_new: WindowsComponents = comps
+        while it_new.next_span() is .Some(sp) {
+            if sp.kind == 1u8 {
+                // RootDir: truncate to 1 (keep prefix only), push RootDir
+                overflow.clear()
+                if inline_len > 1u64 {
+                    inline_len = 1u64
+                }
+                let root_item: WinPushComp = WinPushComp { kind: 1u8, from_cur: false, is_disk: false, start: sp.start, end: sp.end }
+                if inline_len < WIN_NORM_INLINE_CAP {
+                    inline_buf[inline_len] = root_item
+                    inline_len += 1u64
+                } else {
+                    overflow.push(root_item)
+                }
+            } else if sp.kind == 2u8 {
+                // CurDir skipped
+            } else if sp.kind == 3u8 {
+                // ParentDir: pop if last is Normal
+                if overflow.len() > 0u64 {
+                    if overflow[overflow.len() - 1u64].kind == 4u8 {
+                        overflow.truncate(overflow.len() - 1u64)
+                    }
+                } else if inline_len > 0u64 {
+                    if inline_buf[inline_len - 1u64].kind == 4u8 {
+                        inline_len -= 1u64
+                    }
+                }
+            } else {
+                let item: WinPushComp = WinPushComp {
+                    kind: sp.kind,
+                    from_cur: false,
+                    is_disk: false,
+                    start: sp.start,
+                    end: sp.end,
+                }
+                if overflow.len() == 0u64 && inline_len < WIN_NORM_INLINE_CAP {
+                    inline_buf[inline_len] = item
+                    inline_len += 1u64
+                } else {
+                    overflow.push(item)
+                }
+            }
+        }
+
+        // Snapshot `cur` bytes only for the parts referenced by `inline_buf` / `overflow`, then rebuild.
+        // We copy `cur` bytes into a temporary `Bytes` ONLY if needed — actually rebuild into `out` and swap!
+        let rebuilt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cur_view.len() + path.len() + 2u64)
+        let need_sep: bool = false
+        let i: u64 = 0u64
+        while i < inline_len {
+            let item: WinPushComp = inline_buf[i]
+            if need_sep && item.kind != 1u8 {
+                rebuilt.push_byte(WINDOWS_SEPARATOR)
+            }
+            if item.kind == 1u8 {
+                rebuilt.push_byte(WINDOWS_SEPARATOR)
+                need_sep = false
+            } else {
+                if item.kind == 2u8 {
+                    rebuilt.push_byte(0x2Eu8)
+                } else if item.kind == 3u8 {
+                    rebuilt.push_str(PARENT_DIR_STR)
+                } else if item.from_cur {
+                    rebuilt.push_bytes(cur_view[item.start..item.end])
+                } else {
+                    rebuilt.push_bytes(path[item.start..item.end])
+                }
+                need_sep = if item.kind == 0u8 { !item.is_disk } else { true }
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        let ov_n: u64 = overflow.len()
+        while j < ov_n {
+            let item: WinPushComp = overflow[j]
+            if need_sep && item.kind != 1u8 {
+                rebuilt.push_byte(WINDOWS_SEPARATOR)
+            }
+            if item.kind == 1u8 {
+                rebuilt.push_byte(WINDOWS_SEPARATOR)
+                need_sep = false
+            } else {
+                if item.kind == 2u8 {
+                    rebuilt.push_byte(0x2Eu8)
+                } else if item.kind == 3u8 {
+                    rebuilt.push_str(PARENT_DIR_STR)
+                } else if item.from_cur {
+                    rebuilt.push_bytes(cur_view[item.start..item.end])
+                } else {
+                    rebuilt.push_bytes(path[item.start..item.end])
+                }
+                need_sep = if item.kind == 0u8 { !item.is_disk } else { true }
+            }
+            j += 1u64
+        }
+        cur.clear()
+        cur.push_bytes(rebuilt.view_of())
+        return
+    }
+
+    if comps.has_root() {
+        let plen: u64 = cur_comps.prefix_len()
+        cur.truncate(plen)
+        cur.push_bytes(path)
+        return
+    }
+
+    let needs_sep: bool = cur_view.len() > 0u64
+        && cur_view[cur_view.len() - 1u64] != WINDOWS_SEPARATOR
+        && !cur_comps.is_only_disk()
+    if needs_sep {
+        cur.push_byte(WINDOWS_SEPARATOR)
+    }
+    cur.push_bytes(path)
+}
+
+/// Zero-alloc variant of `windows_push_bytes` when joining two immutable slices `base` + `other`
+/// directly into a caller-reused `out` buffer (used by `WindowsPath.join_into`).
+pub fn windows_join_into_bytes(base: [u8], path: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    if path.len() == 0u64 {
+        out.push_bytes(base)
+        return
+    }
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let cur_comps: WindowsComponents = WindowsComponents.new(base)
+
+    if comps.is_absolute() || comps.has_prefix() {
+        out.push_bytes(path)
+        return
+    }
+
+    if cur_comps.has_any_verbatim_prefix() {
+        let inline_buf: [WinPushComp; 128] = [WinPushComp { kind: 0u8, from_cur: true, is_disk: false, start: 0u64, end: 0u64 }; 128]
+        let inline_len: u64 = 0u64
+        let overflow: Vec<WinPushComp> = []
+
+        let it_cur: WindowsComponents = cur_comps
+        let cur_is_disk: bool = cur_comps.has_disk_prefix()
+        while it_cur.next_span() is .Some(sp) {
+            let item: WinPushComp = WinPushComp {
+                kind: sp.kind,
+                from_cur: true,
+                is_disk: sp.kind == 0u8 && cur_is_disk,
+                start: sp.start,
+                end: sp.end,
+            }
+            if overflow.len() == 0u64 && inline_len < WIN_NORM_INLINE_CAP {
+                inline_buf[inline_len] = item
+                inline_len += 1u64
+            } else {
+                overflow.push(item)
+            }
+        }
+
+        let it_new: WindowsComponents = comps
+        while it_new.next_span() is .Some(sp) {
+            if sp.kind == 1u8 {
+                overflow.clear()
+                if inline_len > 1u64 {
+                    inline_len = 1u64
+                }
+                let root_item: WinPushComp = WinPushComp { kind: 1u8, from_cur: false, is_disk: false, start: sp.start, end: sp.end }
+                if inline_len < WIN_NORM_INLINE_CAP {
+                    inline_buf[inline_len] = root_item
+                    inline_len += 1u64
+                } else {
+                    overflow.push(root_item)
+                }
+            } else if sp.kind == 2u8 {
+                // CurDir skipped
+            } else if sp.kind == 3u8 {
+                if overflow.len() > 0u64 {
+                    if overflow[overflow.len() - 1u64].kind == 4u8 {
+                        overflow.truncate(overflow.len() - 1u64)
+                    }
+                } else if inline_len > 0u64 {
+                    if inline_buf[inline_len - 1u64].kind == 4u8 {
+                        inline_len -= 1u64
+                    }
+                }
+            } else {
+                let item: WinPushComp = WinPushComp {
+                    kind: sp.kind,
+                    from_cur: false,
+                    is_disk: false,
+                    start: sp.start,
+                    end: sp.end,
+                }
+                if overflow.len() == 0u64 && inline_len < WIN_NORM_INLINE_CAP {
+                    inline_buf[inline_len] = item
+                    inline_len += 1u64
+                } else {
+                    overflow.push(item)
+                }
+            }
+        }
+
+        let need_sep: bool = false
+        let i: u64 = 0u64
+        while i < inline_len {
+            let item: WinPushComp = inline_buf[i]
+            if need_sep && item.kind != 1u8 {
+                out.push_byte(WINDOWS_SEPARATOR)
+            }
+            if item.kind == 1u8 {
+                out.push_byte(WINDOWS_SEPARATOR)
+                need_sep = false
+            } else {
+                if item.kind == 2u8 {
+                    out.push_byte(0x2Eu8)
+                } else if item.kind == 3u8 {
+                    out.push_str(PARENT_DIR_STR)
+                } else if item.from_cur {
+                    out.push_bytes(base[item.start..item.end])
+                } else {
+                    out.push_bytes(path[item.start..item.end])
+                }
+                need_sep = if item.kind == 0u8 { !item.is_disk } else { true }
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        let ov_n: u64 = overflow.len()
+        while j < ov_n {
+            let item: WinPushComp = overflow[j]
+            if need_sep && item.kind != 1u8 {
+                out.push_byte(WINDOWS_SEPARATOR)
+            }
+            if item.kind == 1u8 {
+                out.push_byte(WINDOWS_SEPARATOR)
+                need_sep = false
+            } else {
+                if item.kind == 2u8 {
+                    out.push_byte(0x2Eu8)
+                } else if item.kind == 3u8 {
+                    out.push_str(PARENT_DIR_STR)
+                } else if item.from_cur {
+                    out.push_bytes(base[item.start..item.end])
+                } else {
+                    out.push_bytes(path[item.start..item.end])
+                }
+                need_sep = if item.kind == 0u8 { !item.is_disk } else { true }
+            }
+            j += 1u64
+        }
+        return
+    }
+
+    if comps.has_root() {
+        let plen: u64 = cur_comps.prefix_len()
+        out.push_bytes(base[0u64..plen])
+        out.push_bytes(path)
+        return
+    }
+
+    out.push_bytes(base)
+    let needs_sep: bool = base.len() > 0u64
+        && base[base.len() - 1u64] != WINDOWS_SEPARATOR
+        && !cur_comps.is_only_disk()
+    if needs_sep {
+        out.push_byte(WINDOWS_SEPARATOR)
+    }
+    out.push_bytes(path)
+}
+
+/// Validate `path` under exact `WindowsEncoding::push_checked` rules without allocating.
+pub fn windows_check_push_bytes(path: [u8]) fails { CheckedPathError } {
+    let normal_cnt: u64 = 0u64
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    while comps.next() is .Some(comp) {
+        match comp {
+            .Prefix(_) => fail CheckedPathError.UnexpectedPrefix,
+            .RootDir => fail CheckedPathError.UnexpectedRoot,
+            .ParentDir => {
+                if normal_cnt == 0u64 {
+                    fail CheckedPathError.PathTraversalAttack
+                }
+                normal_cnt -= 1u64
+            },
+            .Normal(seg) => {
+                if has_windows_disallowed_simd(seg) {
+                    fail CheckedPathError.InvalidFilename
+                }
+                normal_cnt += 1u64
+            },
+            .CurDir => {},
+        }
+    }
+}
+
+/// Atomic checked push onto `cur`.
+pub fn windows_push_checked_bytes(mut cur: std.bytes.Bytes, path: [u8]) fails { CheckedPathError } {
+    windows_check_push_bytes(path)?
+    windows_push_bytes(mut cur, path)
+}
+
+/// Returns `true` if normal segment `seg` cannot trigger prefix/root/separator re-interpretation
+/// inside `WindowsEncoding::push`, allowing direct O(N) single-pass emission in `normalize_into`.
+@inline
+priv fn win_normal_is_plain(seg: [u8], is_verbatim_src: bool) -> bool {
+    let n: u64 = seg.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0: u8 = seg[0u64]
+    if b0 == WINDOWS_SEPARATOR || b0 == WINDOWS_ALT_SEPARATOR {
+        return false
+    }
+    if n >= 2u64 && is_drive_letter_byte(b0) && seg[1u64] == 0x3Au8 {
+        return false
+    }
+    if is_verbatim_src && find_byte_simd(seg, 0u64, WINDOWS_ALT_SEPARATOR) < n {
+        return false
+    }
+    true
+}
+
+/// Lexically normalize Windows `path` into `out` (100% bit-for-bit identical to
+/// `typed-path 0.13.0` `WindowsPath::normalize`, zero heap allocs when `out` is pre-sized
+/// and depth `<= 128` on plain paths).
+pub fn windows_normalize_into(path: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let is_verbatim_src: bool = win_is_exact_verbatim_lead(path)
+    let has_prefix: bool = false
+    let prefix_start: u64 = 0u64
+    let prefix_end: u64 = 0u64
+    let prefix_is_disk: bool = comps.has_disk_prefix()
+    let has_root: bool = false
+    let all_plain: bool = true
+
+    let inline_starts: [u64; 128] = [0u64; 128]
+    let inline_ends: [u64; 128] = [0u64; 128]
+    let inline_len: u64 = 0u64
+    let overflow: Vec<u64> = []
+
+    while comps.next_span() is .Some(sp) {
+        if sp.kind == 0u8 {
+            has_prefix = true
+            prefix_start = sp.start
+            prefix_end = sp.end
+        } else if sp.kind == 1u8 {
+            has_root = true
+        } else if sp.kind == 4u8 {
+            if all_plain && !win_normal_is_plain(path[sp.start..sp.end], is_verbatim_src) {
+                all_plain = false
+            }
+            if overflow.len() == 0u64 && inline_len < WIN_NORM_INLINE_CAP {
+                inline_starts[inline_len] = sp.start
+                inline_ends[inline_len] = sp.end
+                inline_len += 1u64
+            } else {
+                overflow.push(sp.start)
+                overflow.push(sp.end)
+            }
+        } else if sp.kind == 3u8 {
+            if overflow.len() >= 2u64 {
+                let _ = overflow.pop() ?? 0u64
+                let _ = overflow.pop() ?? 0u64
+            } else if inline_len > 0u64 {
+                inline_len -= 1u64
+            }
+        }
+    }
+
+    if all_plain {
+        let need_sep: bool = false
+        if has_prefix {
+            out.push_bytes(path[prefix_start..prefix_end])
+            let ends_bs: bool = prefix_end > prefix_start && path[prefix_end - 1u64] == WINDOWS_SEPARATOR
+            // Exact `typed-path 0.13.0` separator rule after prefix:
+            // - Disk(`C:`): no automatic separator before first normal (unless RootDir is present)
+            // - VerbatimDisk/VerbatimUNC/DeviceNS/UNC/Verbatim: separator needed if not ending in `\`
+            need_sep = !prefix_is_disk && !ends_bs
+        }
+        if has_root {
+            out.push_byte(WINDOWS_SEPARATOR)
+            need_sep = false
+        }
+        let i: u64 = 0u64
+        while i < inline_len {
+            if need_sep {
+                out.push_byte(WINDOWS_SEPARATOR)
+            }
+            out.push_bytes(path[inline_starts[i]..inline_ends[i]])
+            need_sep = true
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        let ov_n: u64 = overflow.len()
+        while j + 1u64 < ov_n {
+            if need_sep {
+                out.push_byte(WINDOWS_SEPARATOR)
+            }
+            out.push_bytes(path[overflow[j]..overflow[j + 1u64]])
+            need_sep = true
+            j += 2u64
+        }
+        return
+    }
+
+    // Slow path for rare embedded prefixes/slashes inside verbatim normal segments:
+    // replay exact `windows_push_bytes` loop from `typed-path 0.13.0`.
+    if has_prefix {
+        windows_push_bytes(mut out, path[prefix_start..prefix_end])
+    }
+    if has_root {
+        windows_push_bytes(mut out, WINDOWS_SEPARATOR_STR)
+    }
+    let i: u64 = 0u64
+    while i < inline_len {
+        windows_push_bytes(mut out, path[inline_starts[i]..inline_ends[i]])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let ov_n: u64 = overflow.len()
+    while j + 1u64 < ov_n {
+        windows_push_bytes(mut out, path[overflow[j]..overflow[j + 1u64]])
+        j += 2u64
+    }
+}
+
+/// Normalize a plain Windows path directly into a caller-supplied fixed byte slice `out`
+/// with strictly zero heap allocations (depth <= 128).
+pub fn windows_normalize_into_slice(path: [u8], mut out: [u8]) -> u64 fails { PathError } {
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let has_prefix: bool = false
+    let prefix_start: u64 = 0u64
+    let prefix_end: u64 = 0u64
+    let prefix_is_disk: bool = comps.has_disk_prefix()
+    let has_root: bool = false
+
+    let inline_starts: [u64; 128] = [0u64; 128]
+    let inline_ends: [u64; 128] = [0u64; 128]
+    let inline_len: u64 = 0u64
+
+    while comps.next_span() is .Some(sp) {
+        if sp.kind == 0u8 {
+            has_prefix = true
+            prefix_start = sp.start
+            prefix_end = sp.end
+        } else if sp.kind == 1u8 {
+            has_root = true
+        } else if sp.kind == 4u8 {
+            if inline_len >= WIN_NORM_INLINE_CAP {
+                fail PathError.BufferTooSmall { needed: path.len(), available: out.len() }
+            }
+            inline_starts[inline_len] = sp.start
+            inline_ends[inline_len] = sp.end
+            inline_len += 1u64
+        } else if sp.kind == 3u8 {
+            if inline_len > 0u64 {
+                inline_len -= 1u64
+            }
+        }
+    }
+
+    // Measure required length first
+    let needed: u64 = 0u64
+    let need_sep: bool = false
+    if has_prefix {
+        needed += prefix_end - prefix_start
+        let ends_bs: bool = prefix_end > prefix_start && path[prefix_end - 1u64] == WINDOWS_SEPARATOR
+        need_sep = !prefix_is_disk && !ends_bs
+    }
+    if has_root {
+        needed += 1u64
+        need_sep = false
+    }
+    let i: u64 = 0u64
+    while i < inline_len {
+        if need_sep {
+            needed += 1u64
+        }
+        needed += inline_ends[i] - inline_starts[i]
+        need_sep = true
+        i += 1u64
+    }
+    if needed > out.len() {
+        fail PathError.BufferTooSmall { needed, available: out.len() }
+    }
+
+    let pos: u64 = 0u64
+    let sep2: bool = false
+    if has_prefix {
+        let plen: u64 = prefix_end - prefix_start
+        copy_bytes_slice(path, prefix_start, mut out, pos, plen)
+        pos += plen
+        let ends_bs: bool = prefix_end > prefix_start && path[prefix_end - 1u64] == WINDOWS_SEPARATOR
+        sep2 = !prefix_is_disk && !ends_bs
+    }
+    if has_root {
+        out[pos] = WINDOWS_SEPARATOR
+        pos += 1u64
+        sep2 = false
+    }
+    let k: u64 = 0u64
+    while k < inline_len {
+        if sep2 {
+            out[pos] = WINDOWS_SEPARATOR
+            pos += 1u64
+        }
+        let seg_len: u64 = inline_ends[k] - inline_starts[k]
+        copy_bytes_slice(path, inline_starts[k], mut out, pos, seg_len)
+        pos += seg_len
+        sep2 = true
+        k += 1u64
+    }
+    pos
+}
+
+/// Component-consistent hash for Windows paths (matches `WindowsPath::eq`, so `c:\a` and `C:/a` hash identically).
+@overflow(wrap)
+pub fn windows_hash_bytes(path: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let prime: u64 = 0x0100_0000_01b3u64
+    let comps: WindowsComponents = WindowsComponents.new(path)
+    let total: u64 = 0u64
+    while comps.next() is .Some(comp) {
+        h = (h ^ win_comp_rank(comp)) * prime
+        match comp {
+            .Prefix(p) => {
+                h = (h ^ win_prefix_rank(p.parsed)) * prime
+                match p.parsed {
+                    .Verbatim(x) | .DeviceNS(x) => {
+                        let i: u64 = 0u64
+                        while i < x.len() { h = (h ^ x[i].to_u64()) * prime; i += 1u64 }
+                        total += x.len()
+                    },
+                    .VerbatimUNC { server, share } | .UNC { server, share } => {
+                        let i: u64 = 0u64
+                        while i < server.len() { h = (h ^ server[i].to_u64()) * prime; i += 1u64 }
+                        h = (h ^ 0xFFu64) * prime
+                        let j: u64 = 0u64
+                        while j < share.len() { h = (h ^ share[j].to_u64()) * prime; j += 1u64 }
+                        total += server.len() + share.len()
+                    },
+                    .VerbatimDisk(d) | .Disk(d) => {
+                        h = (h ^ d.to_u64()) * prime
+                        total += 1u64
+                    },
+                }
+            },
+            .RootDir | .CurDir | .ParentDir => {
+                total += 1u64
+            },
+            .Normal(seg) => {
+                let i: u64 = 0u64
+                while i < seg.len() { h = (h ^ seg[i].to_u64()) * prime; i += 1u64 }
+                total += seg.len()
+            },
+        }
+    }
+    (h ^ total) * prime
+}
+
+// ---------------------------------------------------------------------------
+// WindowsPath (Zero-Copy Borrowed Byte-Slice Wrapper)
+// ---------------------------------------------------------------------------
+
+/// Borrowed Windows path slice (zero-copy, mirrors `typed_path::WindowsPath`).
+@derive(Copy)
+pub struct WindowsPath {
+    priv bytes: [u8],
+}
+
+@inline pub fn WindowsPath.new(bytes: [u8]) -> WindowsPath { WindowsPath { bytes } }
+@inline pub fn WindowsPath.from_str(s: str) -> WindowsPath { let b: [u8] = s; WindowsPath { bytes: b } }
+@inline pub fn WindowsPath.as_bytes(p: WindowsPath) -> [u8] { p.bytes }
+@inline pub fn WindowsPath.len(p: WindowsPath) -> u64 { p.bytes.len() }
+@inline pub fn WindowsPath.is_empty(p: WindowsPath) -> bool { p.bytes.len() == 0u64 }
+
+@inline
+pub fn WindowsPath.to_str(p: WindowsPath) -> Option<str> {
+    match try std.bytes.to_str(p.bytes) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+@inline pub fn WindowsPath.to_string_lossy(p: WindowsPath) -> str { std.text.from_utf8_lossy(p.bytes) }
+@inline pub fn WindowsPath.to_path_buf(p: WindowsPath) -> WindowsPathBuf { WindowsPathBuf.from_bytes(p.bytes) }
+@inline pub fn WindowsPath.components(p: WindowsPath) -> WindowsComponents { WindowsComponents.new(p.bytes) }
+@inline pub fn WindowsPath.ancestors(p: WindowsPath) -> WindowsAncestors { WindowsAncestors { src: p.bytes, end: p.bytes.len(), done: false } }
+@inline pub fn WindowsPath.is_absolute(p: WindowsPath) -> bool { p.components().is_absolute() }
+@inline pub fn WindowsPath.is_relative(p: WindowsPath) -> bool { !p.is_absolute() }
+@inline pub fn WindowsPath.has_root(p: WindowsPath) -> bool { p.components().has_root() }
+@inline pub fn WindowsPath.has_unix_encoding(_p: WindowsPath) -> bool { false }
+@inline pub fn WindowsPath.has_windows_encoding(_p: WindowsPath) -> bool { true }
+
+/// Exact `typed-path 0.13.0` `WindowsPath::is_valid`:
+/// returns `true` iff every `Normal` component contains no disallowed Windows bytes
+/// (`\ / : ? * " > < | \0`). Zero heap allocations.
+@inline
+pub fn WindowsPath.is_valid(p: WindowsPath) -> bool {
+    let comps: WindowsComponents = p.components()
+    while comps.next_span() is .Some(sp) {
+        if sp.kind == 4u8 && has_windows_disallowed_simd(p.bytes[sp.start..sp.end]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict Windows validity check: rejects disallowed bytes AND reserved DOS device names
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`COM9`, `LPT0`..`LPT9`) in any normal component.
+@inline
+pub fn WindowsPath.is_valid_strict(p: WindowsPath) -> bool {
+    let comps: WindowsComponents = p.components()
+    while comps.next_span() is .Some(sp) {
+        if sp.kind == 4u8 {
+            let seg: [u8] = p.bytes[sp.start..sp.end]
+            if has_windows_disallowed_simd(seg) || is_reserved_windows_device_name(seg) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `p` without its final component, or `.None` if empty or ending in a root/non-disk prefix.
+@inline
+pub fn WindowsPath.parent(p: WindowsPath) -> Option<WindowsPath> {
+    let comps: WindowsComponents = p.components()
+    let is_root: bool = match comps.next_back() {
+        .Some(c) => c.is_root(),
+        .None => return .None,
+    }
+    if is_root {
+        .None
+    } else {
+        .Some(WindowsPath.new(p.bytes[comps.remaining_start()..comps.remaining_end()]))
+    }
+}
+
+/// Internal helper returning `[start, end)` byte span of `file_name` inside `p.bytes`.
+@inline
+pub fn WindowsPath.file_name_span(p: WindowsPath) -> Option<WinCompSpan> {
+    let comps: WindowsComponents = p.components()
+    match comps.next_back_span() {
+        .Some(sp) => if sp.kind == 4u8 { .Some(sp) } else { .None },
+        .None => .None,
+    }
+}
+
+@inline
+pub fn WindowsPath.file_name(p: WindowsPath) -> Option<[u8]> {
+    match p.file_name_span() {
+        .Some(sp) => .Some(p.bytes[sp.start..sp.end]),
+        .None => .None,
+    }
+}
+
+@inline
+pub fn WindowsPath.file_stem(p: WindowsPath) -> Option<[u8]> {
+    match p.file_name() {
+        .Some(f) => {
+            let ds: DotSplit = rsplit_file_at_dot(f)
+            .Some(f[0u64..ds.stem_end])
+        },
+        .None => .None,
+    }
+}
+
+@inline
+pub fn WindowsPath.extension(p: WindowsPath) -> Option<[u8]> {
+    match p.file_name() {
+        .Some(f) => {
+            let ds: DotSplit = rsplit_file_at_dot(f)
+            if ds.has_ext {
+                .Some(f[ds.ext_start..f.len()])
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Component-wise prefix matching (`iter_after` matching exact `typed-path 0.13.0` raw component bytes).
+@inline
+priv fn win_iter_after(iter0: WindowsComponents, base0: WindowsComponents) -> Option<WindowsComponents> {
+    let iter: WindowsComponents = iter0
+    let base: WindowsComponents = base0
+    while true {
+        let iter_next: WindowsComponents = iter
+        let a: Option<WindowsComponent> = iter_next.next()
+        let b: Option<WindowsComponent> = base.next()
+        match a {
+            .Some(ca) => match b {
+                .Some(cb) => {
+                    if !std.bytes.eq(ca.as_bytes(), cb.as_bytes()) {
+                        return .None
+                    }
+                    iter = iter_next
+                },
+                .None => return .Some(iter),
+            },
+            .None => match b {
+                .Some(_) => return .None,
+                .None => return .Some(iter),
+            },
+        }
+    }
+    .None
+}
+
+@inline
+pub fn WindowsPath.strip_prefix(p: WindowsPath, base: WindowsPath) -> WindowsPath fails { StripPrefixError } {
+    match win_iter_after(p.components(), base.components()) {
+        .Some(rem) => WindowsPath.new(p.bytes[rem.remaining_start()..rem.remaining_end()]),
+        .None => fail StripPrefixError {},
+    }
+}
+
+@inline
+pub fn WindowsPath.starts_with(p: WindowsPath, base: WindowsPath) -> bool {
+    win_iter_after(p.components(), base.components()).is_some()
+}
+
+@inline
+pub fn WindowsPath.ends_with(p: WindowsPath, child: WindowsPath) -> bool {
+    let a: WindowsComponents = p.components()
+    let b: WindowsComponents = child.components()
+    while true {
+        match b.next_back() {
+            .None => return true,
+            .Some(cb) => match a.next_back() {
+                .Some(ca) => {
+                    if !std.bytes.eq(ca.as_bytes(), cb.as_bytes()) {
+                        return false
+                    }
+                },
+                .None => return false,
+            },
+        }
+    }
+    true
+}
+
+pub fn WindowsPath.normalize(p: WindowsPath) -> WindowsPathBuf {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    windows_normalize_into(p.bytes, mut out)
+    WindowsPathBuf { inner: move out }
+}
+
+@inline
+pub fn WindowsPath.normalize_into(p: WindowsPath, mut out: std.bytes.Bytes) {
+    windows_normalize_into(p.bytes, mut out)
+}
+
+@inline
+pub fn WindowsPath.normalize_into_slice(p: WindowsPath, mut out: [u8]) -> u64 fails { PathError } {
+    windows_normalize_into_slice(p.bytes, mut out)?
+}
+
+pub fn WindowsPath.join(p: WindowsPath, other: WindowsPath) -> WindowsPathBuf {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len() + other.bytes.len() + 2u64)
+    windows_join_into_bytes(p.bytes, other.bytes, mut out)
+    WindowsPathBuf { inner: move out }
+}
+
+@inline
+pub fn WindowsPath.join_into(p: WindowsPath, other: WindowsPath, mut out: std.bytes.Bytes) {
+    windows_join_into_bytes(p.bytes, other.bytes, mut out)
+}
+
+pub fn WindowsPath.join_checked(p: WindowsPath, other: WindowsPath) -> WindowsPathBuf fails { CheckedPathError } {
+    windows_check_push_bytes(other.bytes)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len() + other.bytes.len() + 2u64)
+    windows_join_into_bytes(p.bytes, other.bytes, mut out)
+    WindowsPathBuf { inner: move out }
+}
+
+@inline
+pub fn WindowsPath.join_checked_into(p: WindowsPath, other: WindowsPath, mut out: std.bytes.Bytes) fails { CheckedPathError } {
+    windows_check_push_bytes(other.bytes)?
+    windows_join_into_bytes(p.bytes, other.bytes, mut out)
+}
+
+pub fn WindowsPath.with_file_name(p: WindowsPath, file_name: [u8]) -> WindowsPathBuf {
+    let buf: WindowsPathBuf = p.to_path_buf()
+    buf.set_file_name(file_name)
+    buf
+}
+
+pub fn WindowsPath.with_extension(p: WindowsPath, extension: [u8]) -> WindowsPathBuf {
+    let buf: WindowsPathBuf = p.to_path_buf()
+    let _ = buf.set_extension(extension)
+    buf
+}
+
+@inline
+pub fn WindowsPath.with_windows_encoding(p: WindowsPath) -> WindowsPathBuf {
+    p.to_path_buf()
+}
+
+pub fn WindowsPath.with_windows_encoding_checked(p: WindowsPath) -> WindowsPathBuf fails { CheckedPathError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    let comps: WindowsComponents = p.components()
+    while comps.next() is .Some(comp) {
+        if comp.is_root() {
+            windows_push_bytes(mut out, WINDOWS_SEPARATOR_STR)
+        } else if comp.is_current() {
+            windows_push_bytes(mut out, CURRENT_DIR_STR)
+        } else if comp.is_parent() {
+            windows_push_bytes(mut out, PARENT_DIR_STR)
+        } else {
+            windows_push_checked_bytes(mut out, comp.as_bytes())?
+        }
+    }
+    WindowsPathBuf { inner: move out }
+}
+
+/// Convert `p` from Windows encoding to Unix encoding into a caller-reused buffer `out`
+/// (exact `typed-path 0.13.0` `with_unix_encoding` semantics; 0 heap allocs when pre-sized).
+pub fn WindowsPath.with_unix_encoding_into(p: WindowsPath, mut out: std.bytes.Bytes) {
+    out.clear()
+    let comps: WindowsComponents = p.components()
+    while comps.next() is .Some(comp) {
+        if comp.is_root() {
+            unix_push_bytes(mut out, UNIX_SEPARATOR_STR)
+        } else if comp.is_current() {
+            unix_push_bytes(mut out, CURRENT_DIR_STR)
+        } else if comp.is_parent() {
+            unix_push_bytes(mut out, PARENT_DIR_STR)
+        } else {
+            unix_push_bytes(mut out, comp.as_bytes())
+        }
+    }
+}
+
+/// Convert `p` from Windows encoding to an owned [[UnixPathBuf]].
+pub fn WindowsPath.with_unix_encoding(p: WindowsPath) -> UnixPathBuf {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    p.with_unix_encoding_into(mut out)
+    UnixPathBuf { inner: move out }
+}
+
+/// Alias for [[WindowsPath.with_unix_encoding]].
+@inline
+pub fn WindowsPath.to_unix(p: WindowsPath) -> UnixPathBuf {
+    p.with_unix_encoding()
+}
+
+/// Convert `p` from Windows encoding to a checked [[UnixPathBuf]].
+pub fn WindowsPath.with_unix_encoding_checked(p: WindowsPath) -> UnixPathBuf fails { CheckedPathError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.bytes.len())
+    let comps: WindowsComponents = p.components()
+    while comps.next() is .Some(comp) {
+        if comp.is_root() {
+            unix_push_bytes(mut out, UNIX_SEPARATOR_STR)
+        } else if comp.is_current() {
+            unix_push_bytes(mut out, CURRENT_DIR_STR)
+        } else if comp.is_parent() {
+            unix_push_bytes(mut out, PARENT_DIR_STR)
+        } else {
+            unix_push_checked_bytes(mut out, comp.as_bytes())?
+        }
+    }
+    UnixPathBuf { inner: move out }
+}
+
+/// Pure `absolutize` using an explicit `cwd`:
+/// matches `typed-path 0.13.0` (`C:foo`, `\\?\C:foo`, `\\server`, `\\?\UNC\server` fail `AmbiguousPath`).
+pub fn WindowsPath.absolutize(p: WindowsPath, cwd: WindowsPath) -> WindowsPathBuf fails { PathError } {
+    if p.is_absolute() {
+        return p.normalize()
+    }
+    let joined: WindowsPathBuf = cwd.join(p)
+    if !joined.as_path().is_absolute() {
+        fail PathError.AmbiguousPath
+    }
+    joined.as_path().normalize()
+}
+
+/// Compute a lexical relative path from `from` to `to` (both Windows paths).
+/// Fails if prefixes or root presence do not match.
+pub fn WindowsPath.relative_to(from: WindowsPath, to: WindowsPath) -> WindowsPathBuf fails { PathError } {
+    let fc0: WindowsComponents = from.components()
+    let tc0: WindowsComponents = to.components()
+    if fc0.prefix() != tc0.prefix() {
+        fail PathError.IncompatiblePrefixes
+    }
+    if fc0.has_root() != tc0.has_root() {
+        fail PathError.IncompatibleRoots
+    }
+    let nf: WindowsPathBuf = from.normalize()
+    let nt: WindowsPathBuf = to.normalize()
+    let fb: [u8] = nf.as_bytes()
+    let tb: [u8] = nt.as_bytes()
+
+    let f_starts: Vec<u64> = []
+    let f_ends: Vec<u64> = []
+    let fc: WindowsComponents = WindowsComponents.new(fb)
+    while fc.next_span() is .Some(sp) {
+        if sp.kind == 4u8 {
+            f_starts.push(sp.start)
+            f_ends.push(sp.end)
+        }
+    }
+
+    let t_starts: Vec<u64> = []
+    let t_ends: Vec<u64> = []
+    let tc: WindowsComponents = WindowsComponents.new(tb)
+    while tc.next_span() is .Some(sp) {
+        if sp.kind == 4u8 {
+            t_starts.push(sp.start)
+            t_ends.push(sp.end)
+        }
+    }
+
+    let common: u64 = 0u64
+    let min_len: u64 = if f_starts.len() < t_starts.len() { f_starts.len() } else { t_starts.len() }
+    while common < min_len {
+        if !std.bytes.eq(fb[f_starts[common]..f_ends[common]], tb[t_starts[common]..t_ends[common]]) {
+            break
+        }
+        common += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let up: u64 = common
+    while up < f_starts.len() {
+        if out.len() > 0u64 {
+            out.push_byte(WINDOWS_SEPARATOR)
+        }
+        out.push_str(PARENT_DIR_STR)
+        up += 1u64
+    }
+    let down: u64 = common
+    while down < t_starts.len() {
+        if out.len() > 0u64 {
+            out.push_byte(WINDOWS_SEPARATOR)
+        }
+        out.push_bytes(tb[t_starts[down]..t_ends[down]])
+        down += 1u64
+    }
+    if out.len() == 0u64 {
+        out.push_byte(0x2Eu8)
+    }
+    WindowsPathBuf { inner: move out }
+}
+
+@inline pub fn WindowsPath.to_typed_path(p: WindowsPath) -> TypedPath { .Windows(p) }
+@inline pub fn WindowsPath.to_typed_path_buf(p: WindowsPath) -> TypedPathBuf { TypedPathBuf.from_windows(p.bytes) }
+
+impl std.Eq for WindowsPath {
+    fn eq(a: Self, b: Self) -> bool {
+        a.components().eq_components(b.components())
+    }
+}
+
+impl std.Ord for WindowsPath {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        a.components().cmp_components(b.components())
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Hash for WindowsPath {
+    fn hash(p: Self) -> u64 {
+        windows_hash_bytes(p.bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WindowsPathBuf (Owned Mutable Windows Path)
+// ---------------------------------------------------------------------------
+
+/// Owned, mutable Windows path buffer (mirrors `typed_path::WindowsPathBuf`).
+pub struct WindowsPathBuf {
+    priv inner: std.bytes.Bytes,
+}
+
+@inline pub fn WindowsPathBuf.new() -> WindowsPathBuf { WindowsPathBuf { inner: std.bytes.Bytes.new() } }
+@inline pub fn WindowsPathBuf.with_capacity(cap: u64) -> WindowsPathBuf { WindowsPathBuf { inner: std.bytes.Bytes.with_capacity(cap) } }
+
+@inline
+pub fn WindowsPathBuf.from_bytes(bytes: [u8]) -> WindowsPathBuf {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    WindowsPathBuf { inner: move b }
+}
+
+@inline
+pub fn WindowsPathBuf.from_vec(move v: Vec<u8>) -> WindowsPathBuf {
+    WindowsPathBuf { inner: std.bytes.Bytes.from_vec(move v) }
+}
+
+@inline
+pub fn WindowsPathBuf.from_str(s: str) -> WindowsPathBuf {
+    let b: [u8] = s
+    WindowsPathBuf.from_bytes(b)
+}
+
+@inline pub fn WindowsPathBuf.as_path(p: WindowsPathBuf) -> WindowsPath { WindowsPath.new(p.inner.view_of()) }
+@inline pub fn WindowsPathBuf.as_bytes(p: WindowsPathBuf) -> [u8] { p.inner.view_of() }
+@inline pub fn WindowsPathBuf.into_vec(move p: WindowsPathBuf) -> Vec<u8> { p.inner.into_vec() }
+@inline pub fn WindowsPathBuf.len(p: WindowsPathBuf) -> u64 { p.inner.len() }
+@inline pub fn WindowsPathBuf.is_empty(p: WindowsPathBuf) -> bool { p.inner.is_empty() }
+@inline pub fn WindowsPathBuf.capacity(p: WindowsPathBuf) -> u64 { p.inner.cap() }
+@inline pub fn WindowsPathBuf.clear(mut p: WindowsPathBuf) { p.inner.clear() }
+@inline pub fn WindowsPathBuf.reserve(mut p: WindowsPathBuf, additional: u64) { p.inner.reserve(additional) }
+
+@inline pub fn WindowsPathBuf.push(mut p: WindowsPathBuf, path: [u8]) { windows_push_bytes(mut p.inner, path) }
+@inline pub fn WindowsPathBuf.push_checked(mut p: WindowsPathBuf, path: [u8]) fails { CheckedPathError } { windows_push_checked_bytes(mut p.inner, path)? }
+
+@inline
+pub fn WindowsPathBuf.pop(mut p: WindowsPathBuf) -> bool {
+    let new_len: Option<u64> = match p.as_path().parent() {
+        .Some(par) => .Some(par.len()),
+        .None => .None,
+    }
+    match new_len {
+        .Some(l) => {
+            p.inner.truncate(l)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn WindowsPathBuf.set_file_name(mut p: WindowsPathBuf, file_name: [u8]) {
+    if p.as_path().file_name().is_some() {
+        let _ = p.pop()
+    }
+    p.push(file_name)
+}
+
+pub fn WindowsPathBuf.set_extension(mut p: WindowsPathBuf, extension: [u8]) -> bool {
+    let end_of_stem: Option<u64> = match p.as_path().file_name_span() {
+        .Some(sp) => {
+            let ds: DotSplit = rsplit_file_at_dot(p.inner.view_of()[sp.start..sp.end])
+            .Some(sp.start + ds.stem_end)
+        },
+        .None => .None,
+    }
+    match end_of_stem {
+        .None => false,
+        .Some(end_pos) => {
+            p.inner.truncate(end_pos)
+            if extension.len() > 0u64 {
+                p.inner.push_byte(0x2Eu8)
+                p.inner.push_bytes(extension)
+            }
+            true
+        },
+    }
+}
+
+// Delegating inspection & transformation methods on WindowsPathBuf
+@inline pub fn WindowsPathBuf.to_str(p: WindowsPathBuf) -> Option<str> { p.as_path().to_str() }
+@inline pub fn WindowsPathBuf.to_string_lossy(p: WindowsPathBuf) -> str { p.as_path().to_string_lossy() }
+@inline pub fn WindowsPathBuf.is_absolute(p: WindowsPathBuf) -> bool { p.as_path().is_absolute() }
+@inline pub fn WindowsPathBuf.is_relative(p: WindowsPathBuf) -> bool { p.as_path().is_relative() }
+@inline pub fn WindowsPathBuf.has_root(p: WindowsPathBuf) -> bool { p.as_path().has_root() }
+@inline pub fn WindowsPathBuf.is_valid(p: WindowsPathBuf) -> bool { p.as_path().is_valid() }
+@inline pub fn WindowsPathBuf.is_valid_strict(p: WindowsPathBuf) -> bool { p.as_path().is_valid_strict() }
+@inline pub fn WindowsPathBuf.parent(p: WindowsPathBuf) -> Option<WindowsPath> { p.as_path().parent() }
+@inline pub fn WindowsPathBuf.ancestors(p: WindowsPathBuf) -> WindowsAncestors { p.as_path().ancestors() }
+@inline pub fn WindowsPathBuf.file_name(p: WindowsPathBuf) -> Option<[u8]> { p.as_path().file_name() }
+@inline pub fn WindowsPathBuf.file_stem(p: WindowsPathBuf) -> Option<[u8]> { p.as_path().file_stem() }
+@inline pub fn WindowsPathBuf.extension(p: WindowsPathBuf) -> Option<[u8]> { p.as_path().extension() }
+@inline pub fn WindowsPathBuf.components(p: WindowsPathBuf) -> WindowsComponents { p.as_path().components() }
+@inline pub fn WindowsPathBuf.starts_with(p: WindowsPathBuf, base: WindowsPath) -> bool { p.as_path().starts_with(base) }
+@inline pub fn WindowsPathBuf.ends_with(p: WindowsPathBuf, child: WindowsPath) -> bool { p.as_path().ends_with(child) }
+@inline pub fn WindowsPathBuf.strip_prefix(p: WindowsPathBuf, base: WindowsPath) -> WindowsPath fails { StripPrefixError } { p.as_path().strip_prefix(base)? }
+@inline pub fn WindowsPathBuf.normalize(p: WindowsPathBuf) -> WindowsPathBuf { p.as_path().normalize() }
+@inline pub fn WindowsPathBuf.join(p: WindowsPathBuf, other: WindowsPath) -> WindowsPathBuf { p.as_path().join(other) }
+@inline pub fn WindowsPathBuf.join_checked(p: WindowsPathBuf, other: WindowsPath) -> WindowsPathBuf fails { CheckedPathError } { p.as_path().join_checked(other)? }
+@inline pub fn WindowsPathBuf.with_file_name(p: WindowsPathBuf, name: [u8]) -> WindowsPathBuf { p.as_path().with_file_name(name) }
+@inline pub fn WindowsPathBuf.with_extension(p: WindowsPathBuf, ext: [u8]) -> WindowsPathBuf { p.as_path().with_extension(ext) }
+@inline pub fn WindowsPathBuf.with_unix_encoding(p: WindowsPathBuf) -> UnixPathBuf { p.as_path().with_unix_encoding() }
+@inline pub fn WindowsPathBuf.with_unix_encoding_checked(p: WindowsPathBuf) -> UnixPathBuf fails { CheckedPathError } { p.as_path().with_unix_encoding_checked()? }
+@inline pub fn WindowsPathBuf.to_unix(p: WindowsPathBuf) -> UnixPathBuf { p.as_path().to_unix() }
+@inline pub fn WindowsPathBuf.absolutize(p: WindowsPathBuf, cwd: WindowsPath) -> WindowsPathBuf fails { PathError } { p.as_path().absolutize(cwd)? }
+@inline pub fn WindowsPathBuf.relative_to(p: WindowsPathBuf, to: WindowsPath) -> WindowsPathBuf fails { PathError } { p.as_path().relative_to(to)? }
+
+impl std.Default for WindowsPathBuf {
+    fn default() -> Self {
+        WindowsPathBuf.new()
+    }
+}
+
+impl std.Eq for WindowsPathBuf {
+    fn eq(a: Self, b: Self) -> bool {
+        a.as_path() == b.as_path()
+    }
+}
+
+impl std.Ord for WindowsPathBuf {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.as_path(), b.as_path())
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Hash for WindowsPathBuf {
+    fn hash(p: Self) -> u64 {
+        windows_hash_bytes(p.inner.view_of())
+    }
+}
+
+impl std.Show for WindowsPathBuf {
+    fn show(p: Self, mut s: str) {
+        s.push(p.to_string_lossy())
+    }
+}

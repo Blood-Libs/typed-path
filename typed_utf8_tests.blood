@@ -1,0 +1,116 @@
+/// Unit tests for `TypedPath`/`TypedPathBuf`, `PathType` auto-detection,
+/// UTF-8 checked wrappers (`Utf8UnixPath`, `Utf8WindowsPath`, `Utf8TypedPath`),
+/// and pure `absolutize` / `relative_to` path algebra.
+namespace typed_path
+
+test "typed_path_derive_and_dispatch" {
+    assert TypedPath.derive(b"C:\\some\\path\\to\\file.txt").is_windows()
+    assert TypedPath.derive(b"\\some\\path\\to\\file.txt").is_windows()
+    assert TypedPath.derive(b"\\\\server\\share\\file.txt").is_windows()
+    assert TypedPath.derive(b"\\\\?\\C:\\file.txt").is_windows()
+    assert TypedPath.derive(b"/some/path/to/file.txt").is_unix()
+    assert TypedPath.derive(b"some\\path\\to\\file.txt").is_unix()
+    assert TypedPath.derive(b"file.txt").is_unix()
+    assert TypedPath.derive(b"").is_unix()
+
+    assert detect_path_type(b"D:\\work") is .Windows
+    assert detect_path_type(b"/usr/local/bin") is .Unix
+
+    let tp: TypedPath = TypedPath.derive(b"/tmp/foo/../bar.txt")
+    assert tp.is_absolute()
+    assert std.bytes.eq(tp.normalize().as_bytes(), b"/tmp/bar.txt")
+    assert std.bytes.eq(tp.with_windows_encoding().as_bytes(), b"\\tmp\\foo\\..\\bar.txt")
+    assert std.bytes.eq(tp.join(b"baz").as_bytes(), b"/tmp/foo/../bar.txt/baz")
+    assert (try tp.join_checked(b"/escape")) is .Err(.UnexpectedRoot)
+    assert (try tp.join_checked(b"..")) is .Err(.PathTraversalAttack)
+
+    // TypedComponents bidirectional
+    let tc: TypedComponents = TypedPath.derive(b"/tmp/foo.txt").components()
+    let c0: TypedComponent = tc.next() ?? .Unix(.CurDir)
+    assert c0.is_root()
+    assert std.bytes.eq((tc.next() ?? .Unix(.CurDir)).as_normal_bytes() ?? b"", b"tmp")
+    assert std.bytes.eq((tc.next() ?? .Unix(.CurDir)).as_normal_bytes() ?? b"", b"foo.txt")
+    assert tc.next().is_none()
+
+    // TypedAncestors
+    let ta: TypedAncestors = TypedPath.derive(b"C:\\foo\\bar").ancestors()
+    assert std.bytes.eq((ta.next() ?? TypedPath.unix(b"")).as_bytes(), b"C:\\foo\\bar")
+    assert std.bytes.eq((ta.next() ?? TypedPath.unix(b"")).as_bytes(), b"C:\\foo")
+    assert std.bytes.eq((ta.next() ?? TypedPath.unix(b"")).as_bytes(), b"C:\\")
+    assert ta.next().is_none()
+}
+
+test "typed_path_buf_mutations" {
+    let tb: TypedPathBuf = TypedPathBuf.from_unix(b"/tmp")
+    tb.push(b"file.bk")
+    assert std.bytes.eq(tb.as_bytes(), b"/tmp/file.bk")
+    assert tb.pop()
+    assert std.bytes.eq(tb.as_bytes(), b"/tmp")
+    tb.push_checked(b"sub/../ok.txt")?
+    assert std.bytes.eq(tb.as_bytes(), b"/tmp/sub/../ok.txt")
+    assert (try tb.push_checked(b"/etc")) is .Err(.UnexpectedRoot)
+
+    let wb: TypedPathBuf = TypedPathBuf.from_windows(b"C:\\app")
+    wb.push(b"bin\\tool.exe")
+    assert std.bytes.eq(wb.as_bytes(), b"C:\\app\\bin\\tool.exe")
+    assert std.bytes.eq(wb.with_unix_encoding().as_bytes(), b"/app/bin/tool.exe")
+}
+
+test "utf8_unix_windows_and_typed_wrappers" {
+    let up: Utf8UnixPath = Utf8UnixPath.new("/home/alice/café.tar.gz")
+    assert up.is_absolute()
+    assert up.is_valid()
+    assert (up.parent() ?? Utf8UnixPath.new("")).as_str() == "/home/alice"
+    assert (up.file_name() ?? "") == "café.tar.gz"
+    assert (up.file_stem() ?? "") == "café.tar"
+    assert (up.extension() ?? "") == "gz"
+    assert up.strip_prefix(Utf8UnixPath.new("/home"))?.as_str() == "alice/café.tar.gz"
+    assert up.with_extension("zst").as_str() == "/home/alice/café.tar.zst"
+    assert up.with_windows_encoding().as_str() == "\\home\\alice\\café.tar.gz"
+
+    let wp: Utf8WindowsPath = Utf8WindowsPath.new("C:\\Users\\alice\\docs\\..\\notes.md")
+    assert wp.is_absolute()
+    assert wp.normalize().as_str() == "C:\\Users\\alice\\notes.md"
+    assert (wp.file_name() ?? "") == "notes.md"
+    assert (wp.file_stem() ?? "") == "notes"
+    assert (wp.extension() ?? "") == "md"
+    assert wp.with_unix_encoding().as_str() == "/Users/alice/docs/../notes.md"
+    assert wp.strip_prefix(Utf8WindowsPath.new("C:\\Users"))?.as_str() == "alice\\docs\\..\\notes.md"
+
+    let ut: Utf8TypedPath = Utf8TypedPath.derive("C:\\dev\\proj\\..\\lib")
+    assert ut.is_windows()
+    assert ut.normalize().as_str() == "C:\\dev\\lib"
+    assert ut.with_unix_encoding().as_str() == "/dev/proj/../lib"
+
+    // Invalid UTF-8 bytes rejected cleanly
+    let bad_utf8: [u8; 4] = [0x2Fu8, 0xFFu8, 0xFEu8, 0x61u8]
+    assert (try Utf8UnixPathBuf.from_bytes(bad_utf8)) is .Err(.InvalidUtf8)
+    assert (try Utf8WindowsPathBuf.from_bytes(bad_utf8)) is .Err(.InvalidUtf8)
+    assert Utf8UnixPathBuf.from_bytes(b"/valid/utf8")?.as_str() == "/valid/utf8"
+}
+
+test "pure_absolutize_and_relative_to_algebra" {
+    // Unix absolutize
+    let u_cwd: TypedPath = TypedPath.unix(b"/workspace/app")
+    assert std.bytes.eq(absolutize(TypedPath.unix(b"src/../lib/./mod.blood"), u_cwd)?.as_bytes(), b"/workspace/app/lib/mod.blood")
+    assert std.bytes.eq(absolutize(TypedPath.unix(b"/a/b/../c"), u_cwd)?.as_bytes(), b"/a/c")
+    assert (try UnixPath.new(b"rel").absolutize(UnixPath.new(b"also_rel"))) is .Err(.AmbiguousPath)
+
+    // Unix relative_to
+    assert std.bytes.eq(relative_to(TypedPath.unix(b"/a/b/c"), TypedPath.unix(b"/a/d/e"))?.as_bytes(), b"../../d/e")
+    assert std.bytes.eq(relative_to(TypedPath.unix(b"/a/b"), TypedPath.unix(b"/a/b"))?.as_bytes(), b".")
+    assert std.bytes.eq(relative_to(TypedPath.unix(b"a/b"), TypedPath.unix(b"a/b/c/d"))?.as_bytes(), b"c/d")
+    assert (try relative_to(TypedPath.unix(b"/a/b"), TypedPath.unix(b"a/b"))) is .Err(.IncompatibleRoots)
+
+    // Windows relative_to
+    assert std.bytes.eq(
+        relative_to(TypedPath.windows(b"C:\\Users\\alice\\proj"), TypedPath.windows(b"c:\\Users\\bob\\doc.txt"))?.as_bytes(),
+        b"..\\..\\bob\\doc.txt",
+    )
+    assert std.bytes.eq(
+        relative_to(TypedPath.windows(b"C:\\a\\b"), TypedPath.windows(b"C:\\a\\b"))?.as_bytes(),
+        b".",
+    )
+    assert (try relative_to(TypedPath.windows(b"C:\\a"), TypedPath.windows(b"D:\\a"))) is .Err(.IncompatiblePrefixes)
+    assert (try relative_to(TypedPath.unix(b"/a"), TypedPath.windows(b"C:\\a"))) is .Err(.IncompatiblePrefixes)
+}

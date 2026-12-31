@@ -1,0 +1,164 @@
+/// Shared constants, path type discriminant, and error types matching
+/// `typed-path 0.13.0` (`chipsenkbeil/typed-path`, MIT/Apache-2.0).
+namespace typed_path
+
+// ---------------------------------------------------------------------------
+// Unix Path Constants
+// ---------------------------------------------------------------------------
+
+/// Primary path separator byte on Unix (`'/'`, `0x2F`).
+pub const UNIX_SEPARATOR: u8 = 0x2Fu8
+
+/// Primary path separator string on Unix (`"/"`).
+pub const UNIX_SEPARATOR_STR: str = "/"
+
+/// Current directory component (`"."`).
+pub const CURRENT_DIR_STR: str = "."
+
+/// Parent directory component (`".."`).
+pub const PARENT_DIR_STR: str = ".."
+
+/// Bytes disallowed inside a Unix filename component (`'/'` and `'\0'`).
+pub const UNIX_DISALLOWED_FILENAME_BYTES: [u8; 2] = [0x2Fu8, 0x00u8]
+
+// ---------------------------------------------------------------------------
+// Windows Path Constants
+// ---------------------------------------------------------------------------
+
+/// Primary path separator byte on Windows (`'\\'`, `0x5C`).
+pub const WINDOWS_SEPARATOR: u8 = 0x5Cu8
+
+/// Primary path separator string on Windows (`"\\"`).
+pub const WINDOWS_SEPARATOR_STR: str = "\\"
+
+/// Alternate path separator byte on Windows (`'/'`, `0x2F`).
+pub const WINDOWS_ALT_SEPARATOR: u8 = 0x2Fu8
+
+/// Alternate path separator string on Windows (`"/"`).
+pub const WINDOWS_ALT_SEPARATOR_STR: str = "/"
+
+/// Bytes disallowed inside a Windows filename component:
+/// `'\\'`, `'/'`, `':'`, `'?'`, `'*'`, `'"'`, `'>'`, `'<'`, `'|'`, `'\0'`.
+pub const WINDOWS_DISALLOWED_FILENAME_BYTES: [u8; 10] = [
+    0x5Cu8, 0x2Fu8, 0x3Au8, 0x3Fu8, 0x2Au8,
+    0x22u8, 0x3Eu8, 0x3Cu8, 0x7Cu8, 0x00u8,
+]
+
+/// Case-insensitive Windows reserved DOS device names (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM0`..`COM9`, `LPT0`..`LPT9`).
+pub const WINDOWS_RESERVED_DEVICE_NAMES: [str; 24] = [
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM0",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT0",
+]
+
+// ---------------------------------------------------------------------------
+// Path Type
+// ---------------------------------------------------------------------------
+
+/// Platform path encoding discriminant matching `typed_path::PathType`.
+@derive(Copy, Eq, Show)
+pub enum PathType {
+    /// Unix / POSIX path encoding (`/` separator, no volume prefixes).
+    Unix,
+    /// Windows path encoding (`\` and `/` separators, drive/UNC/verbatim/DeviceNS prefixes).
+    Windows,
+}
+
+// ---------------------------------------------------------------------------
+// Error Types
+// ---------------------------------------------------------------------------
+
+/// Error returned by `strip_prefix` when the given base is not a component-wise
+/// prefix of the path (mirrors `typed_path::StripPrefixError`).
+@derive(Copy, Eq, Show)
+pub struct StripPrefixError {}
+
+/// Human-readable message matching `typed_path::StripPrefixError::fmt`.
+pub fn StripPrefixError.display(_e: StripPrefixError) -> str {
+    "prefix not found"
+}
+
+/// Error returned by `push_checked`, `join_checked`, and `with_*_encoding_checked`
+/// when a path violates safety or validity rules (mirrors `typed_path::CheckedPathError`).
+@derive(Copy, Eq, Show)
+pub enum CheckedPathError {
+    /// A normal component contains bytes disallowed by the target encoding.
+    InvalidFilename,
+    /// A `..` parent component would escape the base path (path traversal attack).
+    PathTraversalAttack,
+    /// A Windows prefix component was encountered inside a checked relative path.
+    UnexpectedPrefix,
+    /// A root directory component was encountered inside a checked relative path.
+    UnexpectedRoot,
+}
+
+/// Human-readable message matching `typed_path::CheckedPathError::fmt`.
+pub fn CheckedPathError.display(e: CheckedPathError) -> str {
+    match e {
+        .InvalidFilename => "path contains invalid filename",
+        .PathTraversalAttack => "path attempts to escape original path",
+        .UnexpectedPrefix => "path contains unexpected prefix",
+        .UnexpectedRoot => "path contains unexpected root",
+    }
+}
+
+/// Compact numeric discriminant (`1..=4`) for deterministic encoding/testing.
+@inline
+pub fn CheckedPathError.code(e: CheckedPathError) -> u64 {
+    match e {
+        .InvalidFilename => 1u64,
+        .PathTraversalAttack => 2u64,
+        .UnexpectedPrefix => 3u64,
+        .UnexpectedRoot => 4u64,
+    }
+}
+
+/// Error returned when parsing a single component, prefix, or UTF-8 path fails.
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    /// Input was empty and contained no component.
+    Empty,
+    /// Input contained more than one path component.
+    MoreThanOneComponent,
+    /// Input did not begin with a valid Windows path prefix.
+    NotAPrefix,
+    /// Input contained invalid UTF-8 bytes.
+    InvalidUtf8,
+}
+
+/// Human-readable description of a [[ParseError]].
+pub fn ParseError.display(e: ParseError) -> str {
+    match e {
+        .Empty => "no component found",
+        .MoreThanOneComponent => "found more than one component",
+        .NotAPrefix => "not a prefix",
+        .InvalidUtf8 => "path contains invalid UTF-8",
+    }
+}
+
+/// Error returned by pure path algebra (`absolutize`, `relative_to`) and
+/// fixed-buffer `*_into_slice` operations.
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    /// Path cannot be absolutized without ambiguity (e.g., Windows drive-relative
+    /// `C:foo`, `\\?\C:foo`, or server-only UNC `\\server` joined onto `cwd`).
+    AmbiguousPath,
+    /// `relative_to` received one absolute and one relative path (or mismatched root presence).
+    IncompatibleRoots,
+    /// `relative_to` received two Windows paths with incompatible volume prefixes
+    /// (e.g., `C:\a` vs `D:\b`) or mismatched `TypedPath` encodings.
+    IncompatiblePrefixes,
+    /// Caller-provided fixed output slice was too small for the result.
+    BufferTooSmall { needed: u64, available: u64 },
+}
+
+/// Human-readable description of a [[PathError]].
+pub fn PathError.display(e: PathError) -> str {
+    match e {
+        .AmbiguousPath => "path cannot be absolutized without ambiguity",
+        .IncompatibleRoots => "paths have incompatible roots",
+        .IncompatiblePrefixes => "paths have incompatible prefixes or encodings",
+        .BufferTooSmall { needed, available } => "buffer too small: needed $needed bytes, available $available",
+    }
+}

@@ -1,0 +1,8 @@
+.blood/
+.blood-db/
+.pkg-cache/
+_upstream/
+target/
+*.o
+*.wasm
+*.tmp
