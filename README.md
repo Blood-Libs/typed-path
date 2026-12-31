@@ -1,5 +1,9 @@
 # typed_path
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/typed-path@v0.1.0 --name typed_path` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 A pure **Blood `v0.0.26`** library for platform-independent Unix and Windows path parsing, prefix classification, lexical normalization, traversal-checked joins, and cross-encoding conversion targeting exact behavioral parity with [`typed-path 0.13.0`](https://github.com/chipsenkbeil/typed-path).
 
 - **100% Pure Blood:** `caps: []`, `0 unsafe`, `0 extern service`, `0` external dependencies.
@@ -159,6 +163,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `typed-path` 0.13.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`16581237956259308034`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Workload `326-typed-path` — Unix & Windows Typed Path Parsing, Prefix Classification, Lexical Normalization, Traversal-Checked Joins & Cross-Encoding Conversion (`typed-path`)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 2.649 ms/call | 5.545 ms/call | **Blood 2.09× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1856 KiB | 2220 KiB | -16% |
+| **Native ELF binary** (stripped release) | 199.5 KiB | 330.6 KiB | -40% |
+| **Release build time** (cold) | 4.4s | 6.9s | 1.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.310 ms/call | 6.683 ms/call | **Blood 2.02× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 73.8 KiB / **23.6 KiB** | 50.7 KiB / 18.2 KiB | +29% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 32.5 KiB / **14.4 KiB** | 40.4 KiB / 17.8 KiB | -19% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (8.78s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.09× faster natively** (`2.649 ms` vs `5.545 ms`) and **Blood is 2.02× faster in WASM32** (-19% `Oz` gz), with `0 unsafe`, `caps: []`, -40% native ELF, and -16% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
