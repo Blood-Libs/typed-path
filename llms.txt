@@ -24,3 +24,6 @@
 - `typed.blood` (1052 LOC, 3 pub fn, 11 pub types)
 - `unix.blood` (1392 LOC, 9 pub fn, 6 pub types)
 - `windows.blood` (2258 LOC, 11 pub fn, 8 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
