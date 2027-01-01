@@ -1,8 +1,18 @@
 # typed_path
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/typed-path@v0.1.0 --name typed_path` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/typed-path/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/typed-path/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/typed-path@v0.1.0 --name typed_path`
+> **Docs & Benchmarks:** [blood-libs.github.io/typed-path/](https://blood-libs.github.io/typed-path/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 2.649 ms | 5.545 ms | **Blood 2.09× faster** |
+| WASM32 `Oz` gz | 14.4 KiB | 17.8 KiB | -19% |
+| Native ELF / RSS | 199.5 KiB / 1856 KiB | 330.6 KiB / 2220 KiB | -40% ELF |
+| LLVM Tests | 36/36 passed (8.78s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 A pure **Blood `v0.0.26`** library for platform-independent Unix and Windows path parsing, prefix classification, lexical normalization, traversal-checked joins, and cross-encoding conversion targeting exact behavioral parity with [`typed-path 0.13.0`](https://github.com/chipsenkbeil/typed-path).
 
