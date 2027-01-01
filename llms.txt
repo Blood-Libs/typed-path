@@ -1,0 +1,26 @@
+# typed-path (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Unix & Windows path parser, all 6 Windows prefix kinds, lexical normalize, traversal-safe join_checked, u8x32 SIMD scan, @budget(max_heap_allocs: 0) & typed-path 0.13.0 parity
+
+- Version: v0.1.0
+- Package name: typed_path
+- Install: `blood pkg add github:Blood-Libs/typed-path@v0.1.0 --name typed_path`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/typed-path
+- Docs: https://blood-libs.github.io/typed-path/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 2.649 ms vs Rust 5.545 ms (2.09x Rust/Blood)
+- WASM32: Blood 3.310 ms vs Rust 6.683 ms
+- Native ELF: Blood 199.5 KiB vs Rust 330.6 KiB (-40%)
+- Peak RSS: Blood 1856 KiB vs Rust 2220 KiB (-16%)
+
+## Modules (5 source files, 6702 LOC, 35 pub fn)
+- `errors.blood` (164 LOC, 0 pub fn, 16 pub types)
+- `simd.blood` (401 LOC, 12 pub fn, 2 pub types)
+- `typed.blood` (1052 LOC, 3 pub fn, 11 pub types)
+- `unix.blood` (1392 LOC, 9 pub fn, 6 pub types)
+- `windows.blood` (2258 LOC, 11 pub fn, 8 pub types)
